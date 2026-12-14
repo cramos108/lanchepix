@@ -1,7 +1,9 @@
 import { db, ensureSettings } from "./db";
 import { nowIso } from "./id";
 import { isOwnerDevice, staffRole } from "./account";
+import { t } from "./i18n";
 import { supabase, supabaseConfigured } from "./supabase";
+import { toast } from "./toast";
 import type { Settings } from "./types";
 
 const CLAIMED_UID_KEY = "vendor_claimed_uid";
@@ -201,9 +203,25 @@ async function upsertSelfOwner(userId: string): Promise<void> {
   }
 }
 
+function markVendorClaimed(userId: string): void {
+  writeLs(CLAIMED_UID_KEY, userId);
+}
+
+function claimRefusalMessage(error: { message?: string } | null): string {
+  const msg = (error?.message ?? "").toLowerCase();
+  if (msg.includes("vendor already claimed")) return t("pt", "storeClaim.alreadyClaimed");
+  if (msg.includes("not listed")) return t("pt", "storeClaim.notListed");
+  if (msg.includes("auth user id")) return t("pt", "storeClaim.uidStyle");
+  if (msg.includes("window closed")) return t("pt", "storeClaim.windowClosed");
+  if (msg.includes("already a member")) return t("pt", "storeClaim.memberRole");
+  if (msg.includes("already claimed a vendor")) return t("pt", "storeClaim.alreadyUsed");
+  return t("pt", "storeClaim.refused");
+}
+
 /**
  * One-time claim: keep the local vendor_id (and all Dexie/cloud rows) and
  * attach this device's auth.uid() as dono. New shops use auth.uid() as vendor_id.
+ * A refused claim never changes vendor_id.
  */
 export async function claimOwnerVendor(
   settings: Settings,
@@ -214,49 +232,17 @@ export async function claimOwnerVendor(
 
   if (settings.vendorId === userId) {
     await upsertSelfOwner(userId);
-    try {
-      localStorage.setItem(CLAIMED_UID_KEY, userId);
-    } catch {
-      /* private mode */
-    }
+    markVendorClaimed(userId);
     return settings;
   }
 
-  try {
-    if (localStorage.getItem(CLAIMED_UID_KEY) === userId) return settings;
-  } catch {
-    /* private mode */
-  }
+  if (readLs(CLAIMED_UID_KEY) === userId) return settings;
 
   const { error } = await supabase.rpc("claim_legacy_vendor", {
     p_vendor_id: settings.vendorId,
   });
   if (!error) {
-    try {
-      localStorage.setItem(CLAIMED_UID_KEY, userId);
-    } catch {
-      /* private mode */
-    }
-    return settings;
-  }
-
-  const already = /already claimed/i.test(error.message ?? "");
-  if (already) {
-    console.error("claim_legacy_vendor:", error.message);
-    return settings;
-  }
-
-  const insert = await supabase.from("vendor_members").insert({
-    vendor_id: settings.vendorId,
-    user_id: userId,
-    role: "dono",
-  });
-  if (!insert.error) {
-    try {
-      localStorage.setItem(CLAIMED_UID_KEY, userId);
-    } catch {
-      /* private mode */
-    }
+    markVendorClaimed(userId);
     return settings;
   }
 
@@ -265,27 +251,9 @@ export async function claimOwnerVendor(
     return settings;
   }
 
-  const emptyLegacy = /cannot claim empty/i.test(error.message ?? "");
-  if (!emptyLegacy) {
-    console.error("claim_legacy_vendor:", error.message);
-    return settings;
-  }
-
-  // Never-synced local shop: adopt auth.uid() so later RLS writes succeed.
-  const next: Settings = {
-    ...settings,
-    vendorId: userId,
-    updatedAt: nowIso(),
-    dirty: true,
-  };
-  await db.settings.put(next);
-  await upsertSelfOwner(userId);
-  try {
-    localStorage.setItem(CLAIMED_UID_KEY, userId);
-  } catch {
-    /* private mode */
-  }
-  return next;
+  console.error("claim_legacy_vendor:", error.message);
+  toast(claimRefusalMessage(error), "err");
+  return settings;
 }
 
 async function shopLooksEmpty(): Promise<boolean> {
@@ -333,7 +301,6 @@ export async function hydrateOwnerFromCloud(userId: string): Promise<Settings> {
   const { hydrateCloudShop } = await import("./sync");
   await hydrateCloudShop();
   setLaunchChoice("new");
-  writeLs(CLAIMED_UID_KEY, userId);
   return (await db.settings.get("app")) ?? next;
 }
 

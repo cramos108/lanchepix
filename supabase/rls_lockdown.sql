@@ -9,8 +9,10 @@
 -- drops vendor_members after devices have claimed; it is idempotent.
 --
 -- After this script + the matching app deploy:
---   - Owner device opens the app once (anonymous session + claim)
+--   - Owner device opens the app once (anonymous session + claim of a
+--     listed pre-migration vendor_id; window is 30 days)
 --   - Existing helpers scan a new pairing code once
+--   - A second anonymous user cannot claim a claimed, unlisted, or uid-style id
 --
 -- Rollback: supabase/rls_lockdown_rollback.sql (restores using(true) policies).
 -- Verify:
@@ -137,6 +139,46 @@ create table if not exists public.vendor_members (
 create index if not exists vendor_members_user_idx on public.vendor_members (user_id);
 create index if not exists vendor_members_vendor_idx on public.vendor_members (vendor_id, role);
 
+-- Allowlist of pre-migration vendor_ids. Filled once. Clients get no grants.
+create table if not exists public.legacy_vendor_claims (
+  vendor_id uuid primary key,
+  claimed_by uuid,
+  claimed_at timestamptz
+);
+
+create unique index if not exists legacy_vendor_claims_one_per_user
+  on public.legacy_vendor_claims (claimed_by)
+  where claimed_by is not null;
+
+create table if not exists public.legacy_claim_config (
+  id integer primary key default 1 check (id = 1),
+  claim_deadline timestamptz not null
+);
+
+insert into public.legacy_claim_config (id, claim_deadline)
+values (1, now() + interval '30 days')
+on conflict (id) do nothing;
+
+insert into public.legacy_vendor_claims (vendor_id)
+select distinct ids.vendor_id
+from (
+  select vendor_id from public.products where vendor_id is not null
+  union
+  select vendor_id from public.sales where vendor_id is not null
+  union
+  select vendor_id from public.customers where vendor_id is not null
+  union
+  select vendor_id from public.settings where vendor_id is not null
+) ids
+where not exists (select 1 from public.legacy_vendor_claims)
+  and not exists (select 1 from auth.users u where u.id = ids.vendor_id);
+
+alter table public.legacy_vendor_claims enable row level security;
+alter table public.legacy_claim_config enable row level security;
+
+revoke all on table public.legacy_vendor_claims from public, anon, authenticated;
+revoke all on table public.legacy_claim_config from public, anon, authenticated;
+
 -- ---------------------------------------------------------------------------
 -- Membership helpers (security definer so RLS does not recurse)
 -- ---------------------------------------------------------------------------
@@ -211,7 +253,8 @@ as $$
   );
 $$;
 
--- First owner device to open the app after this migration claims its local vendor_id.
+-- One-time claim of a pre-migration vendor_id listed in legacy_vendor_claims.
+-- Atomic UPDATE ... WHERE claimed_by IS NULL RETURNING is the lock.
 create or replace function public.claim_legacy_vendor(p_vendor_id uuid)
 returns jsonb
 language plpgsql
@@ -220,8 +263,9 @@ set search_path = public
 as $$
 declare
   uid uuid := auth.uid();
-  existing_dono uuid;
-  has_data boolean;
+  deadline timestamptz;
+  claimed_id uuid;
+  existing_role text;
 begin
   if uid is null then
     raise exception 'not authenticated';
@@ -230,45 +274,80 @@ begin
     raise exception 'vendor_id required';
   end if;
 
-  if exists (
-    select 1 from public.vendor_members
-    where vendor_id = p_vendor_id and user_id = uid
-  ) then
+  if exists (select 1 from auth.users u where u.id = p_vendor_id) then
+    raise exception 'cannot claim auth user id';
+  end if;
+
+  select m.role into existing_role
+  from public.vendor_members m
+  where m.vendor_id = p_vendor_id and m.user_id = uid;
+
+  if existing_role is not null and existing_role <> 'dono' then
+    raise exception 'already a member of this vendor';
+  end if;
+
+  if existing_role = 'dono' then
     return jsonb_build_object('ok', true, 'vendor_id', p_vendor_id, 'already', true);
   end if;
 
-  if p_vendor_id = uid then
-    insert into public.vendor_members (vendor_id, user_id, role)
-    values (p_vendor_id, uid, 'dono')
-    on conflict (vendor_id, user_id) do nothing;
-    return jsonb_build_object('ok', true, 'vendor_id', p_vendor_id, 'self', true);
-  end if;
-
-  select m.user_id into existing_dono
-  from public.vendor_members m
-  where m.vendor_id = p_vendor_id and m.role = 'dono'
-  limit 1;
-
-  if existing_dono is not null then
+  if exists (
+    select 1 from public.vendor_members
+    where vendor_id = p_vendor_id and role = 'dono' and user_id <> uid
+  ) then
     raise exception 'vendor already claimed';
   end if;
 
-  select exists (
-    select 1 from public.products where vendor_id = p_vendor_id or owner_id = p_vendor_id
-    union all
-    select 1 from public.sales where vendor_id = p_vendor_id or owner_id = p_vendor_id
-    union all
-    select 1 from public.customers where vendor_id = p_vendor_id or owner_id = p_vendor_id
-    union all
-    select 1 from public.settings where vendor_id = p_vendor_id or owner_id = p_vendor_id
-  ) into has_data;
+  select c.claim_deadline into deadline
+  from public.legacy_claim_config c
+  where c.id = 1;
 
-  if not has_data then
-    raise exception 'cannot claim empty vendor';
+  if deadline is null or now() > deadline then
+    raise exception 'legacy claim window closed';
+  end if;
+
+  if exists (
+    select 1 from public.legacy_vendor_claims
+    where claimed_by = uid and vendor_id <> p_vendor_id
+  ) then
+    raise exception 'already claimed a vendor';
+  end if;
+
+  if exists (
+    select 1 from public.legacy_vendor_claims
+    where vendor_id = p_vendor_id and claimed_by = uid
+  ) then
+    insert into public.vendor_members (vendor_id, user_id, role)
+    values (p_vendor_id, uid, 'dono')
+    on conflict (vendor_id, user_id) do update
+      set role = 'dono', updated_at = now();
+    return jsonb_build_object('ok', true, 'vendor_id', p_vendor_id, 'already', true);
+  end if;
+
+  begin
+    update public.legacy_vendor_claims
+    set claimed_by = uid,
+        claimed_at = now()
+    where vendor_id = p_vendor_id
+      and claimed_by is null
+    returning vendor_id into claimed_id;
+  exception
+    when unique_violation then
+      raise exception 'already claimed a vendor';
+  end;
+
+  if claimed_id is null then
+    if exists (
+      select 1 from public.legacy_vendor_claims where vendor_id = p_vendor_id
+    ) then
+      raise exception 'vendor already claimed';
+    end if;
+    raise exception 'vendor not listed for legacy claim';
   end if;
 
   insert into public.vendor_members (vendor_id, user_id, role)
-  values (p_vendor_id, uid, 'dono');
+  values (p_vendor_id, uid, 'dono')
+  on conflict (vendor_id, user_id) do update
+    set role = 'dono', updated_at = now();
 
   return jsonb_build_object('ok', true, 'vendor_id', p_vendor_id, 'claimed', true);
 end;
@@ -416,7 +495,8 @@ begin
     where schemaname = 'public'
       and tablename in (
         'products', 'sales', 'customers', 'settings',
-        'pairing_codes', 'device_sessions', 'store_pairs', 'vendor_members'
+        'pairing_codes', 'device_sessions', 'store_pairs', 'vendor_members',
+        'legacy_vendor_claims', 'legacy_claim_config'
       )
   loop
     execute format('drop policy if exists %I on %I.%I', r.policyname, r.schemaname, r.tablename);
@@ -430,6 +510,8 @@ alter table public.settings enable row level security;
 alter table public.pairing_codes enable row level security;
 alter table public.device_sessions enable row level security;
 alter table public.vendor_members enable row level security;
+alter table public.legacy_vendor_claims enable row level security;
+alter table public.legacy_claim_config enable row level security;
 
 do $$
 begin
@@ -607,6 +689,8 @@ revoke all on table public.settings from anon, public;
 revoke all on table public.pairing_codes from anon, public;
 revoke all on table public.device_sessions from anon, public;
 revoke all on table public.vendor_members from anon, public;
+revoke all on table public.legacy_vendor_claims from public, anon, authenticated;
+revoke all on table public.legacy_claim_config from public, anon, authenticated;
 
 do $$
 begin
@@ -668,7 +752,8 @@ begin
   where schemaname = 'public'
     and tablename in (
       'products', 'sales', 'customers', 'settings',
-      'pairing_codes', 'device_sessions', 'store_pairs', 'vendor_members'
+      'pairing_codes', 'device_sessions', 'store_pairs', 'vendor_members',
+      'legacy_vendor_claims', 'legacy_claim_config'
     )
     and (
       coalesce(qual, '') = 'true'
@@ -683,3 +768,15 @@ begin
     raise exception 'Open RLS policies still present: %', bad;
   end if;
 end $$;
+
+-- ---------------------------------------------------------------------------
+-- Manual test checklist (SQL Editor, as a second anonymous user):
+--   1. claim_legacy_vendor('<already-claimed vendor_id>')
+--      → vendor already claimed
+--   2. claim_legacy_vendor('<random uuid not in legacy_vendor_claims>')
+--      → vendor not listed for legacy claim
+--   3. claim_legacy_vendor(auth.uid())
+--      → cannot claim auth user id
+-- Local Dexie vendor_id on that device must stay unchanged.
+-- Full steps: supabase/MANUAL_TEST.md
+-- ---------------------------------------------------------------------------

@@ -3,6 +3,10 @@
 -- that were never in schema.sql. This re-opens every tenant table.
 -- Use only to undo a test apply. Do not run on production unless you
 -- intend to return to using(true) access for anon/public.
+--
+-- Keeps claim_legacy_vendor, legacy_vendor_claims, and legacy_claim_config
+-- unless you uncomment the optional drops at the bottom. The tightened claim
+-- RPC is safe to leave in place while using(true) is back.
 
 -- Drop lock-down policies (same table set as the forward migration)
 do $$
@@ -15,7 +19,8 @@ begin
     where schemaname = 'public'
       and tablename in (
         'products', 'sales', 'customers', 'settings',
-        'pairing_codes', 'device_sessions', 'store_pairs', 'vendor_members'
+        'pairing_codes', 'device_sessions', 'store_pairs', 'vendor_members',
+        'legacy_vendor_claims', 'legacy_claim_config'
       )
   loop
     execute format('drop policy if exists %I on %I.%I', r.policyname, r.schemaname, r.tablename);
@@ -96,12 +101,14 @@ grant select, insert, update, delete on
   public.pairing_codes
 to anon, authenticated;
 
--- Optional: keep vendor_members / RPCs in place (harmless while using(true)
--- is back). Uncomment to remove them too.
+-- Optional: keep vendor_members / RPCs / claim allowlist in place (harmless
+-- while using(true) is back). Uncomment to remove them too.
 -- drop function if exists public.redeem_pairing_code(text);
 -- drop function if exists public.claim_legacy_vendor(uuid);
 -- drop function if exists public.helper_can_edit_prices(uuid);
 -- drop function if exists public.can_access_vendor(uuid, uuid);
 -- drop function if exists public.vendor_member_role(uuid);
 -- drop function if exists public.is_vendor_member(uuid);
+-- drop table if exists public.legacy_vendor_claims;
+-- drop table if exists public.legacy_claim_config;
 -- drop table if exists public.vendor_members;
