@@ -318,7 +318,6 @@ as $$
 begin
   if coalesce(auth.role(), '') = 'service_role'
      or current_user in ('postgres', 'supabase_admin', 'service_role')
-     or (auth.uid() is null and current_setting('request.jwt.claims', true) is null)
   then
     return new;
   end if;
@@ -338,6 +337,10 @@ create trigger settings_lock_plan
 
 -- One-time claim of a pre-migration vendor_id listed in legacy_vendor_claims.
 -- Atomic UPDATE ... WHERE claimed_by IS NULL RETURNING is the lock.
+-- Unlisted ids always raise 'vendor not listed for legacy claim' before the
+-- deadline check, so local-only owners can still adopt auth.uid() after the
+-- window closes. Deadline applies only to listed + unclaimed ids. Idempotent
+-- re-claim by the same user still succeeds after the deadline.
 create or replace function public.claim_legacy_vendor(p_vendor_id uuid)
 returns jsonb
 language plpgsql
@@ -380,6 +383,30 @@ begin
     raise exception 'vendor already claimed';
   end if;
 
+  if not exists (
+    select 1 from public.legacy_vendor_claims where vendor_id = p_vendor_id
+  ) then
+    raise exception 'vendor not listed for legacy claim';
+  end if;
+
+  if exists (
+    select 1 from public.legacy_vendor_claims
+    where vendor_id = p_vendor_id and claimed_by = uid
+  ) then
+    insert into public.vendor_members (vendor_id, user_id, role)
+    values (p_vendor_id, uid, 'dono')
+    on conflict (vendor_id, user_id) do update
+      set role = 'dono', updated_at = now();
+    return jsonb_build_object('ok', true, 'vendor_id', p_vendor_id, 'already', true);
+  end if;
+
+  if exists (
+    select 1 from public.legacy_vendor_claims
+    where vendor_id = p_vendor_id and claimed_by is not null
+  ) then
+    raise exception 'vendor already claimed';
+  end if;
+
   select c.claim_deadline into deadline
   from public.legacy_claim_config c
   where c.id = 1;
@@ -395,17 +422,6 @@ begin
     raise exception 'already claimed a vendor';
   end if;
 
-  if exists (
-    select 1 from public.legacy_vendor_claims
-    where vendor_id = p_vendor_id and claimed_by = uid
-  ) then
-    insert into public.vendor_members (vendor_id, user_id, role)
-    values (p_vendor_id, uid, 'dono')
-    on conflict (vendor_id, user_id) do update
-      set role = 'dono', updated_at = now();
-    return jsonb_build_object('ok', true, 'vendor_id', p_vendor_id, 'already', true);
-  end if;
-
   begin
     update public.legacy_vendor_claims
     set claimed_by = uid,
@@ -419,12 +435,7 @@ begin
   end;
 
   if claimed_id is null then
-    if exists (
-      select 1 from public.legacy_vendor_claims where vendor_id = p_vendor_id
-    ) then
-      raise exception 'vendor already claimed';
-    end if;
-    raise exception 'vendor not listed for legacy claim';
+    raise exception 'vendor already claimed';
   end if;
 
   insert into public.vendor_members (vendor_id, user_id, role)
@@ -965,6 +976,8 @@ commit;
 --      → vendor already claimed
 --   2. claim_legacy_vendor('<random uuid not in legacy_vendor_claims>')
 --      → vendor not listed for legacy claim
+--   2b. with claim_deadline = now(): unlisted uuid still → vendor not listed
+--       for legacy claim; listed unclaimed uuid → legacy claim window closed
 --   3. claim_legacy_vendor(auth.uid())
 --      → cannot claim auth user id
 -- Cross-tenant writes (user B, A's vendor_id):
