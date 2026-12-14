@@ -22,7 +22,7 @@ export class AppDB extends Dexie {
 
 export const db = new AppDB();
 
-export async function ensureSettings(): Promise<Settings> {
+export async function ensureSettings(preferredVendorId?: string): Promise<Settings> {
   const existing = await db.settings.get("app");
   if (existing) {
     const patched = {
@@ -44,7 +44,7 @@ export async function ensureSettings(): Promise<Settings> {
   }
   const created: Settings = {
     id: "app",
-    vendorId: newId(),
+    vendorId: preferredVendorId || newId(),
     storeName: "Meu negócio",
     pixKey: "",
     merchantName: "MEU NEGOCIO",

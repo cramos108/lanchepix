@@ -440,13 +440,15 @@ export async function deleteAccountAndAllData(): Promise<void> {
   } catch {
     /* offline or no backend */
   }
+  const { getAuthUserId } = await import("./deviceAuth");
+  const nextVendorId = (await getAuthUserId()) || newId();
   await db.transaction("rw", db.products, db.sales, db.customers, db.settings, async () => {
     await db.products.clear();
     await db.sales.clear();
     await db.customers.clear();
     await db.settings.put({
       id: "app",
-      vendorId: newId(),
+      vendorId: nextVendorId,
       storeName: "Meu negócio",
       pixKey: "",
       merchantName: "MEU NEGOCIO",

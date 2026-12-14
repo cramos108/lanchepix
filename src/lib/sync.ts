@@ -8,6 +8,7 @@ import {
   staffRole,
 } from "./account";
 import { db, ensureSettings } from "./db";
+import { ensureAnonymousSession } from "./deviceAuth";
 import { backupCatalog, clearCatalogBackup, isOfflineError } from "./persist";
 import { supabase, supabaseConfigured } from "./supabase";
 import { normalizeCurrency, normalizeLang } from "./locale";
@@ -316,8 +317,10 @@ function fromRemoteCustomer(r: RemoteCustomer): Customer {
 function toRemoteSettings(s: Settings): Record<string, unknown> {
   return {
     vendor_id: s.vendorId,
+    owner_id: s.vendorId,
     store_name: s.storeName,
     pix_key: s.pixKey,
+    chave_pix: s.pixKey,
     merchant_name: s.merchantName,
     merchant_city: s.merchantCity,
     whatsapp: s.whatsapp,
@@ -419,6 +422,7 @@ async function applyFetchedProducts(rows: RemoteProduct[]): Promise<void> {
 export async function pushAndPull(): Promise<void> {
   if (running || !supabaseConfigured) return;
   if (typeof navigator !== "undefined" && !navigator.onLine) return;
+  await ensureAnonymousSession();
   running = true;
   lastError = null;
   emit();
@@ -493,13 +497,17 @@ export async function pushAndPull(): Promise<void> {
 
     if (settings.dirty && isOwnerDevice(settings)) {
       const full = toRemoteSettings(settings);
-      let { error } = await supabase.from("settings").upsert(full);
+      let { error } = await supabase
+        .from("settings")
+        .upsert(full, { onConflict: "vendor_id" });
       if (error && isSchemaCacheError(error)) {
         const withoutBrand = { ...full };
         delete withoutBrand.logo_url;
         delete withoutBrand.instagram_handle;
         delete withoutBrand.custom_qr_footer;
-        ({ error } = await supabase.from("settings").upsert(withoutBrand));
+        ({ error } = await supabase
+          .from("settings")
+          .upsert(withoutBrand, { onConflict: "vendor_id" }));
       }
       if (error && isSchemaCacheError(error)) {
         const core = { ...full };
@@ -509,7 +517,12 @@ export async function pushAndPull(): Promise<void> {
         delete core.logo_url;
         delete core.instagram_handle;
         delete core.custom_qr_footer;
-        ({ error } = await supabase.from("settings").upsert(core));
+        ({ error } = await supabase
+          .from("settings")
+          .upsert(core, { onConflict: "vendor_id" }));
+      }
+      if (error) {
+        ({ error } = await supabase.from("settings").upsert(full));
       }
       if (error) throw error;
       const current = await db.settings.get("app");
@@ -723,6 +736,7 @@ export async function pushSaleImmediate(sale: Sale): Promise<void> {
     if (!supabaseConfigured) {
       throw new Error("Supabase não configurado. A venda ficou só neste aparelho.");
     }
+    await ensureAnonymousSession();
     const settings = await ensureSettings();
     const linkedChefeId = (() => {
       try {
@@ -844,6 +858,7 @@ export async function pushCustomerImmediate(customer: Customer): Promise<void> {
 export async function refetchOwnerProducts(): Promise<number> {
   if (productFetchLock) return productFetchLock;
   productFetchLock = (async () => {
+    await ensureAnonymousSession();
     const settings = await ensureSettings();
     let linkedOwnerId = "";
     try {
@@ -879,6 +894,7 @@ export async function refetchOwnerProducts(): Promise<number> {
 
 /** Ajudante/Desktop: inherit Chefe pix, WhatsApp, currency, language, payment link. */
 export async function refetchOwnerSettings(): Promise<Settings> {
+  await ensureAnonymousSession();
   const local = await ensureSettings();
   if (!supabaseConfigured) {
     rememberPrefs(local);
@@ -1073,6 +1089,42 @@ export async function fetchVendorSalesFromSupabase(): Promise<Sale[]> {
   return ((data ?? []) as RemoteSale[]).map(fromRemoteSale);
 }
 
+export async function refetchOwnerCustomers(): Promise<number> {
+  await ensureAnonymousSession();
+  const settings = await ensureSettings();
+  const ownerId = getActiveOwnerId(settings);
+  if (!ownerId || !supabaseConfigured) return 0;
+  let { data, error } = await supabase
+    .from("customers")
+    .select("*")
+    .eq("owner_id", ownerId);
+  if (error || !data?.length) {
+    const byVendor = await supabase.from("customers").select("*").eq("vendor_id", ownerId);
+    if (!byVendor.error && byVendor.data?.length) {
+      data = byVendor.data;
+      error = null;
+    }
+  }
+  if (error) throw new Error(error.message);
+  const rows = ((data ?? []) as RemoteCustomer[]).map(fromRemoteCustomer);
+  await db.transaction("rw", db.customers, async () => {
+    const dirty = (await db.customers.toArray()).filter((c) => c.dirty);
+    await db.customers.clear();
+    if (rows.length) await db.customers.bulkPut(rows);
+    for (const c of dirty) {
+      if (!(await db.customers.get(c.id))) await db.customers.put(c);
+    }
+  });
+  return rows.length;
+}
+
+export async function hydrateCloudShop(): Promise<void> {
+  await refetchOwnerSettings();
+  await refetchOwnerProducts();
+  await refetchOwnerSales();
+  await refetchOwnerCustomers();
+}
+
 export async function refetchOwnerSales(): Promise<number> {
   const settings = await ensureSettings();
   const currentUser = { id: settings.vendorId };
@@ -1241,6 +1293,9 @@ export async function deleteRemoteVendorData(vendorId: string): Promise<void> {
   await supabase.from("customers").delete().eq("owner_id", vendorId);
   await supabase.from("customers").delete().eq("vendor_id", vendorId);
   await supabase.from("settings").delete().eq("vendor_id", vendorId);
+  await supabase.from("pairing_codes").delete().eq("owner_id", vendorId);
+  await supabase.from("device_sessions").delete().eq("owner_id", vendorId);
+  await supabase.from("vendor_members").delete().eq("vendor_id", vendorId);
 }
 
 /** Hard wipe of catalog and orders for this owner in Supabase. */

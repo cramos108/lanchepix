@@ -5,6 +5,7 @@ import { useLiveQuery } from "dexie-react-hooks";
 import { QRCodeCanvas } from "qrcode.react";
 import { AtSign, Camera, Cloud, Copy, Download, Lock, ShieldAlert, Trash2, Upload, X } from "lucide-react";
 import { HelperSessionView } from "@/components/HelperSessionView";
+import { StoreProtectCard } from "@/components/StoreProtectCard";
 import { Button, Field, Modal, inputClass } from "@/components/ui";
 import { db, ensureSettings } from "@/lib/db";
 import { nowIso } from "@/lib/id";
@@ -308,6 +309,10 @@ function SettingsForm({
           aparelhos liberados. Totais, Pix e planos só o dono vê.
         </p>
       )}
+
+      {isOwnerDevice(settings) ? (
+        <StoreProtectCard settings={settings} onRestored={onRestored} />
+      ) : null}
 
       <Field label="Tipo de negócio">
         <select

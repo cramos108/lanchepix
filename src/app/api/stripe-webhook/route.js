@@ -7,11 +7,13 @@ function supabaseAdmin() {
   const url = (process.env.NEXT_PUBLIC_SUPABASE_URL ?? "")
     .replace(/\/rest\/v1\/?$/, "")
     .replace(/\/$/, "");
-  const key =
-    process.env.SUPABASE_SERVICE_ROLE_KEY?.trim() ||
-    process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY?.trim() ||
-    "";
-  if (!url || !key) return null;
+  const key = process.env.SUPABASE_SERVICE_ROLE_KEY?.trim() || "";
+  if (!url) {
+    throw new Error("Stripe webhook: NEXT_PUBLIC_SUPABASE_URL ausente");
+  }
+  if (!key) {
+    throw new Error("Stripe webhook: SUPABASE_SERVICE_ROLE_KEY ausente");
+  }
   return createClient(url, key, {
     auth: { persistSession: false, autoRefreshToken: false },
   });
@@ -26,10 +28,13 @@ function paidPlanFromMeta(meta) {
 async function activateRemotePlan(vendorId, plan) {
   const id = String(vendorId ?? "").trim();
   if (!id) return;
-  const db = supabaseAdmin();
-  if (!db) {
-    console.error("Stripe webhook: Supabase não configurado");
-    return;
+  let db;
+  try {
+    db = supabaseAdmin();
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    console.error(message);
+    throw err;
   }
   const { error } = await db
     .from("settings")
@@ -55,6 +60,14 @@ export async function POST(request) {
   const webhookSecret = process.env.STRIPE_WEBHOOK_SECRET?.trim();
   if (!secret || !webhookSecret) {
     return Response.json({ error: "Stripe webhook não configurado" }, { status: 500 });
+  }
+  const serviceRole = process.env.SUPABASE_SERVICE_ROLE_KEY?.trim() || "";
+  if (!serviceRole) {
+    console.error("Stripe webhook: SUPABASE_SERVICE_ROLE_KEY ausente");
+    return Response.json(
+      { error: "SUPABASE_SERVICE_ROLE_KEY ausente" },
+      { status: 500 },
+    );
   }
 
   const signature = request.headers.get("stripe-signature");

@@ -18,12 +18,15 @@ import { useHideBalances } from "@/components/Money";
 import { MasterSettingsProvider } from "@/components/MasterSettingsProvider";
 import { MetaAppPixel } from "@/components/MetaAppPixel";
 import { PairingJoinModal } from "@/components/PairingJoinModal";
+import { StoreBackupBanner } from "@/components/StoreBackupBanner";
+import { StoreLaunchModal } from "@/components/StoreLaunchModal";
 import { TutorialModal, useTutorial } from "@/components/TutorialModal";
 import { PwaInstallBanner } from "@/components/PwaInstallBanner";
 import { UpgradeModal } from "@/components/UpgradeModal";
 import {
   accountVendorId,
   getActiveOwnerId,
+  isOwnerDevice,
   isStaffDevice,
   staffRole,
   staffRoleLabel,
@@ -31,7 +34,15 @@ import {
 } from "@/lib/account";
 import { toggleHideBalances } from "@/lib/privacy";
 import { APP_NAME } from "@/lib/brand";
-import { db, ensureSettings } from "@/lib/db";
+import { db } from "@/lib/db";
+import {
+  ensureDeviceAuth,
+  getAuthSnapshot,
+  readLaunchChoice,
+  resetDeviceAuthCache,
+  setLaunchChoice,
+  subscribeAuthSnapshot,
+} from "@/lib/deviceAuth";
 import { isReceivableStatus } from "@/lib/types";
 import {
   openUpgradeModal,
@@ -43,6 +54,11 @@ import {
 } from "@/lib/plan";
 import { useChefeProfileOnce } from "@/lib/chefePix";
 import { restorePairFromLocal, subscribePairingJoinModal } from "@/lib/pairing";
+import {
+  BACKUP_SALE_THRESHOLD,
+  backupNagDismissed,
+  ownerNeedsBackup,
+} from "@/lib/storeBackup";
 import { scheduleSync, startSalesRealtime, subscribeSync, getSyncState } from "@/lib/sync";
 import { subscribeToast, type Toast } from "@/lib/toast";
 import { useT } from "@/lib/i18n";
@@ -76,6 +92,13 @@ export function AppShell({ children }: { children: React.ReactNode }) {
   const [syncTick, setSyncTick] = useState(0);
   const [pairManual, setPairManual] = useState(false);
   const [pairDismissed, setPairDismissed] = useState(false);
+  const [launchOpen, setLaunchOpen] = useState(false);
+  const [nagHidden, setNagHidden] = useState(false);
+  const authSnapshot = useSyncExternalStore(
+    subscribeAuthSnapshot,
+    getAuthSnapshot,
+    getAuthSnapshot,
+  );
   const pairCodeFromUrl = useSyncExternalStore(
     (onChange) => {
       window.addEventListener("popstate", onChange);
@@ -111,6 +134,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
       const rows = await db.sales.filter((s) => isReceivableStatus(s.status)).toArray();
       return visibleSalesForDevice(rows, app).length;
     }, []) ?? 0;
+  const saleCount = useLiveQuery(() => db.sales.count(), []) ?? 0;
   const settings = useLiveQuery(() => db.settings.get("app"), []);
   const helper = isStaffDevice(settings);
   const chefeProfile = useChefeProfileOnce(
@@ -131,11 +155,25 @@ export function AppShell({ children }: { children: React.ReactNode }) {
   }, [settings, settings?.currency, settings?.language]);
 
   useEffect(() => {
-    void ensureSettings()
+    void ensureDeviceAuth()
       .then(() => restorePairFromLocal())
       .then(async () => {
         const { restorePaidPlanIfNeeded } = await import("@/lib/plan");
         await restorePaidPlanIfNeeded();
+        const app = await db.settings.get("app");
+        const helper = isStaffDevice(app);
+        const emptyShop = (await db.products.count()) === 0 && (await db.sales.count()) === 0;
+        const auth = getAuthSnapshot();
+        if (
+          !helper &&
+          isOwnerDevice(app) &&
+          emptyShop &&
+          !readLaunchChoice() &&
+          (auth.isAnonymous || !auth.userId)
+        ) {
+          setLaunchOpen(true);
+          return;
+        }
         const { refetchOwnerProducts, refetchOwnerSettings } = await import("@/lib/sync");
         try {
           await refetchOwnerSettings();
@@ -322,6 +360,13 @@ export function AppShell({ children }: { children: React.ReactNode }) {
         </div>
       ) : null}
 
+      {ownerNeedsBackup(authSnapshot, settings) &&
+      saleCount >= BACKUP_SALE_THRESHOLD &&
+      !backupNagDismissed() &&
+      !nagHidden ? (
+        <StoreBackupBanner onDismiss={() => setNagHidden(true)} />
+      ) : null}
+
       <PwaInstallBanner />
 
       <main className="flex-1 px-4 pb-28 pt-4">
@@ -370,11 +415,29 @@ export function AppShell({ children }: { children: React.ReactNode }) {
       </nav>
 
       <TutorialModal
-        open={tutorialOpen}
+        open={tutorialOpen && !launchOpen}
         onClose={closeTutorial}
         step={tutorialStep}
         setStep={setTutorialStep}
         onConnectHelper={() => setPairManual(true)}
+      />
+      <StoreLaunchModal
+        open={launchOpen}
+        onStartNew={() => {
+          setLaunchOpen(false);
+          resetDeviceAuthCache();
+          void ensureDeviceAuth().then(() => {
+            scheduleSync();
+            void import("@/lib/sync").then((m) => m.pushAndPull());
+          });
+        }}
+        onHelper={() => {
+          setLaunchChoice("new");
+          setLaunchOpen(false);
+          setPairManual(true);
+          resetDeviceAuthCache();
+          void ensureDeviceAuth();
+        }}
       />
       <PairingJoinModal
         key={`${pairOpen ? "open" : "shut"}-${pairCodeFromUrl}`}

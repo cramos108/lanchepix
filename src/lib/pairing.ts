@@ -9,6 +9,7 @@ import {
   type StaffRole,
 } from "./account";
 import { db, ensureSettings } from "./db";
+import { ensureAnonymousSession } from "./deviceAuth";
 import { nowIso } from "./id";
 import { supabase, supabaseConfigured } from "./supabase";
 import type { Settings } from "./types";
@@ -59,7 +60,7 @@ function randomCode(): string {
   return String(100000 + Math.floor(Math.random() * 900000));
 }
 
-function parseMetadata(raw?: string | null): {
+function parseMetadata(raw?: string | null | Record<string, unknown>): {
   store_name?: string;
   expires_at?: string;
   hide_store_totals?: boolean;
@@ -70,7 +71,9 @@ function parseMetadata(raw?: string | null): {
 } {
   if (!raw) return {};
   try {
-    const value = JSON.parse(raw) as {
+    const value = (
+      typeof raw === "string" ? JSON.parse(raw) : raw
+    ) as {
       store_name?: string;
       expires_at?: string;
       hide_store_totals?: boolean;
@@ -300,22 +303,30 @@ export async function createPairingCode(
 
   try {
     if (!supabaseConfigured) throw new Error("Supabase não configurado");
+    await ensureAnonymousSession();
     const payload = { code, owner_id: ownerId };
     const withPixCol = await supabase.from("pairing_codes").insert({
       ...payload,
-      metadata,
+      metadata: pairPayload,
       role: assignedRole,
       chave_pix: pixKey,
     });
     if (withPixCol.error) {
       const withRole = await supabase
         .from("pairing_codes")
-        .insert({ ...payload, metadata, role: assignedRole });
+        .insert({ ...payload, metadata: pairPayload, role: assignedRole });
       if (withRole.error) {
-        const withMeta = await supabase.from("pairing_codes").insert({ ...payload, metadata });
+        const withMeta = await supabase
+          .from("pairing_codes")
+          .insert({ ...payload, metadata: pairPayload });
         if (withMeta.error) {
-          const second = await supabase.from("pairing_codes").insert(payload);
-          if (second.error) throw second.error;
+          const asText = await supabase
+            .from("pairing_codes")
+            .insert({ ...payload, metadata });
+          if (asText.error) {
+            const second = await supabase.from("pairing_codes").insert(payload);
+            if (second.error) throw second.error;
+          }
         }
       }
     }
@@ -365,39 +376,74 @@ export async function redeemPairingCode(
 
   try {
     if (!supabaseConfigured) throw new Error("Supabase não configurado");
-    let query = await supabase
-      .from("pairing_codes")
-      .select("code, owner_id, metadata, role, chave_pix")
-      .eq("code", code)
-      .maybeSingle();
-    if (query.error) {
-      query = await supabase
+    const userId = await ensureAnonymousSession();
+    const redeemed = await supabase.rpc("redeem_pairing_code", { p_code: code });
+    if (!redeemed.error && redeemed.data) {
+      const row = redeemed.data as {
+        owner_id?: string;
+        role?: string;
+        chave_pix?: string;
+        metadata?: Record<string, unknown> | string | null;
+      };
+      if (row.owner_id) {
+        ownerId = String(row.owner_id);
+        const extra = parseMetadata(row.metadata);
+        storeName = extra.store_name ?? "";
+        expiresAt = extra.expires_at ?? "";
+        allowHelperEditPrices = extra.allow_helper_edit_prices === true;
+        role = normalizePairRole(row.role || extra.role);
+        hideStoreTotals =
+          role === "gerente" ? false : extra.hide_store_totals !== false;
+        pixKeyFromCode = String(
+          extra.chave_pix || extra.pix_key || row.chave_pix || "",
+        ).trim();
+      }
+    }
+    if (!ownerId) {
+      let query = await supabase
         .from("pairing_codes")
-        .select("code, owner_id, metadata")
+        .select("code, owner_id, metadata, role, chave_pix")
         .eq("code", code)
         .maybeSingle();
+      if (query.error) {
+        query = await supabase
+          .from("pairing_codes")
+          .select("code, owner_id, metadata")
+          .eq("code", code)
+          .maybeSingle();
+      }
+      if (query.error) {
+        query = await supabase
+          .from("pairing_codes")
+          .select("code, owner_id")
+          .eq("code", code)
+          .maybeSingle();
+      }
+      if (query.error) throw query.error;
+      const row = query.data as (PairingCodeRow & { role?: string | null }) | null;
+      if (!row?.owner_id) throw new Error("Código não encontrado.");
+      ownerId = row.owner_id;
+      const extra = parseMetadata(row.metadata);
+      storeName = extra.store_name ?? "";
+      expiresAt = extra.expires_at ?? "";
+      allowHelperEditPrices = extra.allow_helper_edit_prices === true;
+      role = normalizePairRole(row.role || extra.role);
+      hideStoreTotals =
+        role === "gerente" ? false : extra.hide_store_totals !== false;
+      pixKeyFromCode = String(
+        extra.chave_pix || extra.pix_key || row.chave_pix || "",
+      ).trim();
+      if (userId) {
+        await supabase.from("vendor_members").upsert(
+          {
+            vendor_id: ownerId,
+            user_id: userId,
+            role: role === "gerente" ? "gerente" : "ajudante",
+          },
+          { onConflict: "vendor_id,user_id" },
+        );
+      }
     }
-    if (query.error) {
-      query = await supabase
-        .from("pairing_codes")
-        .select("code, owner_id")
-        .eq("code", code)
-        .maybeSingle();
-    }
-    if (query.error) throw query.error;
-    const row = query.data as (PairingCodeRow & { role?: string | null }) | null;
-    if (!row?.owner_id) throw new Error("Código não encontrado.");
-    ownerId = row.owner_id;
-    const extra = parseMetadata(row.metadata);
-    storeName = extra.store_name ?? "";
-    expiresAt = extra.expires_at ?? "";
-    allowHelperEditPrices = extra.allow_helper_edit_prices === true;
-    role = normalizePairRole(row.role || extra.role);
-    hideStoreTotals =
-      role === "gerente" ? false : extra.hide_store_totals !== false;
-    pixKeyFromCode = String(
-      extra.chave_pix || extra.pix_key || row.chave_pix || "",
-    ).trim();
   } catch (err) {
     console.error("Pairing code select failed, trying local fallback:", err);
     const local = lookupLocalFallback(code);
