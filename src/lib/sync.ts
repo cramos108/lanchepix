@@ -11,6 +11,7 @@ import { db, ensureSettings } from "./db";
 import { ensureAnonymousSession, ensureDeviceAuth } from "./deviceAuth";
 import { t } from "./i18n";
 import { backupCatalog, clearCatalogBackup, isOfflineError } from "./persist";
+import { getStoredActivePlan, persistActivePlan, normalizePlan } from "./plan";
 import { supabase, supabaseConfigured } from "./supabase";
 import { normalizeCurrency, normalizeLang } from "./locale";
 import { setPrefs } from "./prefs";
@@ -31,13 +32,34 @@ let liveRealtime: { ownerId: string; stop: () => void } | null = null;
 let lastError: string | null = null;
 let lastSyncAt: string | null = null;
 let linkState: "ok" | "not_linked" = "ok";
+let planUnconfirmed = false;
 
 const listeners = new Set<() => void>();
 
 export type SyncLinkState = "ok" | "not_linked";
 
 export function getSyncState() {
-  return { running, lastError, lastSyncAt, linkState };
+  return { running, lastError, lastSyncAt, linkState, planUnconfirmed };
+}
+
+function applyPulledPlan(
+  local: Settings,
+  remotePlan: string | null | undefined,
+  staff: boolean,
+): { plan: Settings["plan"]; unconfirmed: boolean } {
+  if (staff) return { plan: "equipe", unconfirmed: false };
+  const remote = normalizePlan(remotePlan);
+  if (remote === "pro" || remote === "equipe") {
+    persistActivePlan(remote === "equipe" ? "negocio" : "pro");
+    return { plan: remote, unconfirmed: false };
+  }
+  const localPaid = local.plan === "pro" || local.plan === "equipe";
+  const stored = getStoredActivePlan();
+  const checkoutPaid = stored === "pro" || stored === "equipe";
+  if (localPaid && checkoutPaid) {
+    return { plan: local.plan === "equipe" ? "equipe" : "pro", unconfirmed: true };
+  }
+  return { plan: "free", unconfirmed: false };
 }
 
 export class UnsyncedDirtyError extends Error {
@@ -725,16 +747,12 @@ export async function pushAndPull(): Promise<void> {
       const remote = remoteSettings as RemoteSettings;
       const local = await db.settings.get("app");
       if (local && (staff || !local.dirty)) {
+        const pulled = applyPulledPlan(local, remote.plan, staff);
+        planUnconfirmed = pulled.unconfirmed;
         const merged: Settings = {
           ...local,
           ...billingFromRemote(remote, local),
-          plan: staff
-            ? "equipe"
-            : remote.plan === "equipe"
-              ? "equipe"
-              : remote.plan === "pro"
-                ? "pro"
-                : "free",
+          plan: pulled.plan,
           businessType:
             (remote.business_type || "").trim() ||
             normalizeBusinessType(remote.business_type),
@@ -747,6 +765,15 @@ export async function pushAndPull(): Promise<void> {
         };
         await db.settings.put(merged);
         rememberPrefs(merged);
+      } else if (local) {
+        const pulled = applyPulledPlan(local, remote.plan, staff);
+        planUnconfirmed = pulled.unconfirmed;
+      }
+    } else {
+      const local = await db.settings.get("app");
+      if (local) {
+        const pulled = applyPulledPlan(local, "free", staff);
+        planUnconfirmed = pulled.unconfirmed;
       }
     }
 
@@ -1080,18 +1107,28 @@ export async function refetchOwnerSettings(): Promise<Settings> {
       .maybeSingle();
     if (!byOwner.error && byOwner.data) remote = byOwner.data as RemoteSettings;
   }
-  if (!remote) {
-    rememberPrefs(local);
-    return local;
-  }
   const staff = !isOwnerDevice(local);
-  if (!staff && local.dirty) {
+  if (!remote) {
+    const pulled = applyPulledPlan(local, "free", staff);
+    planUnconfirmed = pulled.unconfirmed;
+    emit();
     rememberPrefs(local);
     return local;
   }
+  if (!staff && local.dirty) {
+    const pulled = applyPulledPlan(local, remote.plan, staff);
+    planUnconfirmed = pulled.unconfirmed;
+    emit();
+    rememberPrefs(local);
+    return local;
+  }
+  const pulled = applyPulledPlan(local, remote.plan, staff);
+  planUnconfirmed = pulled.unconfirmed;
+  emit();
   const merged: Settings = {
     ...local,
     ...billingFromRemote(remote, local),
+    plan: pulled.plan,
     dirty: staff ? false : local.dirty,
     updatedAt: staff ? local.updatedAt : remote.updated_at || local.updatedAt,
   };

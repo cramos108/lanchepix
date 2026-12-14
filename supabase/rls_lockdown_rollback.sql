@@ -19,6 +19,28 @@ drop trigger if exists customers_force_owner_id on public.customers;
 drop trigger if exists settings_force_owner_id on public.settings;
 drop trigger if exists settings_lock_plan on public.settings;
 
+-- Mirror lock_plan body if the function is left in place (trigger is dropped).
+create or replace function public.lanchepix_settings_lock_plan()
+returns trigger
+language plpgsql
+set search_path = public
+as $$
+begin
+  if coalesce(auth.role(), '') = 'service_role'
+     or current_user in ('postgres', 'supabase_admin', 'service_role')
+     or (auth.uid() is null and current_setting('request.jwt.claims', true) is null)
+  then
+    return new;
+  end if;
+  if tg_op = 'INSERT' then
+    new.plan := 'free';
+  else
+    new.plan := old.plan;
+  end if;
+  return new;
+end;
+$$;
+
 -- Drop lock-down policies (same table set as the forward migration)
 do $$
 declare

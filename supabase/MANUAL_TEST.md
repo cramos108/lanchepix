@@ -26,9 +26,17 @@ Also: a helper already in `vendor_members` as `gerente`/`ajudante` calling claim
 As authenticated user B (not a member of vendor A):
 
 1. `insert into public.products (vendor_id, owner_id, name, price_cents) values ('<A>', auth.uid(), 'x', 100);` → RLS failure. Trigger sets `owner_id = vendor_id` (A) first; B is not a member of A. Same for `sales`, `customers`, and `settings` (including a fake Pix key). A's rows stay unchanged.
-2. `update public.settings set plan = 'equipe' where vendor_id = auth.uid();` → `plan` stays `OLD.plan`. Inserts from the app force `plan = 'free'`. Stripe webhook with the service role can still set `pro` / `equipe`.
+2. `update public.settings set plan = 'equipe' where vendor_id = auth.uid();` → `plan` stays `OLD.plan`. Inserts from the app force `plan = 'free'`. Stripe webhook with the service role (and postgres / supabase_admin sessions) can still set `pro` / `equipe`.
 3. `insert into public.device_sessions (device_id, owner_id, role) values (auth.uid(), '<A>', 'dono');` → RLS failure.
 4. Owner A still syncs products, sales, customers, and settings. A paired helper still reads the catalog, records sales, and (if allowed) edits prices. Helper catalog inserts stay blocked unless role is `dono`/`gerente`.
+
+## Stripe plan webhook + lock
+
+Do this on the preview deployment. Do not run SQL on production.
+
+1. Owner with **no** `settings` row. Send a Stripe **test-mode** `checkout.session.completed` (paid) to the preview webhook (`/api/stripe-webhook`) with `client_reference_id` / `metadata.vendor_id` = that owner's vendor id and `metadata.plan` = `pro` or `negocio`. The handler UPSERTs `settings` (`vendor_id`, `owner_id`, `plan`, `updated_at`). Confirm `settings.plan` is `pro` / `equipe`. If the upsert fails, the webhook returns **500** (Stripe retries), not 200.
+2. As that owner (authenticated, not service_role), `update public.settings set plan = 'pro' where vendor_id = auth.uid();` (or an app API write) → `plan` stays `free` (or the previous server plan). The trigger still forces `'free'` on insert and `OLD.plan` on update for authenticated users.
+3. After checkout on the phone, local plan is paid and `active_plan` is stored. If the next pull still returns `plan = 'free'` (webhook delay), Dexie keeps the paid plan and Configurações shows "Plano ainda não confirmado pelo servidor". A remote `pro` or `equipe` always replaces local.
 
 ## Pairing (single-use, 2h, rate limit)
 

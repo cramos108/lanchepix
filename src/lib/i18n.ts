@@ -158,6 +158,7 @@ const DICT: Record<Lang, Record<string, string>> = {
     "sync.loseDirtyConfirm": "Continuar e perder essas vendas?",
     "sync.helperRepair": "Peça um novo código ao dono para reconectar",
     "sync.helperRepairCta": "Inserir código",
+    "sync.planUnconfirmed": "Plano ainda não confirmado pelo servidor",
   },
   en: {
     "nav.sell": "Sell",
@@ -314,6 +315,7 @@ const DICT: Record<Lang, Record<string, string>> = {
     "sync.loseDirtyConfirm": "Continue and lose them?",
     "sync.helperRepair": "Ask the owner for a new code to reconnect",
     "sync.helperRepairCta": "Enter code",
+    "sync.planUnconfirmed": "Plan not confirmed by server",
   },
   es: {
     "nav.sell": "Vender",
@@ -470,6 +472,7 @@ const DICT: Record<Lang, Record<string, string>> = {
     "sync.loseDirtyConfirm": "¿Continuar y perderlas?",
     "sync.helperRepair": "Pide un código nuevo al dueño para reconectar",
     "sync.helperRepairCta": "Ingresar código",
+    "sync.planUnconfirmed": "Plan aún no confirmado por el servidor",
   },
 };
 

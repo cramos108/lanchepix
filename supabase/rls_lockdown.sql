@@ -305,14 +305,18 @@ create trigger settings_force_owner_id
   before insert or update on public.settings
   for each row execute function public.lanchepix_force_owner_id();
 
--- Stripe webhook (service_role) is the only client allowed to change plan.
+-- Stripe webhook (service_role) and database admin sessions can change plan.
+-- Authenticated app users stay on INSERT 'free' / UPDATE OLD.plan.
 create or replace function public.lanchepix_settings_lock_plan()
 returns trigger
 language plpgsql
 set search_path = public
 as $$
 begin
-  if coalesce(auth.role(), '') = 'service_role' then
+  if coalesce(auth.role(), '') = 'service_role'
+     or current_user in ('postgres', 'supabase_admin', 'service_role')
+     or (auth.uid() is null and current_setting('request.jwt.claims', true) is null)
+  then
     return new;
   end if;
   if tg_op = 'INSERT' then

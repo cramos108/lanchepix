@@ -36,15 +36,22 @@ async function activateRemotePlan(vendorId, plan) {
     console.error(message);
     throw err;
   }
-  const { error } = await db
-    .from("settings")
-    .update({
+  const { error } = await db.from("settings").upsert(
+    {
+      vendor_id: id,
+      owner_id: id,
       plan,
       updated_at: new Date().toISOString(),
-    })
-    .eq("vendor_id", id);
+    },
+    { onConflict: "vendor_id" },
+  );
   if (error) {
-    console.error("Stripe webhook: falha ao atualizar plano", error.message);
+    console.error(
+      "Stripe webhook: falha ao gravar plano (upsert settings)",
+      error.message,
+      { vendor_id: id, plan },
+    );
+    throw new Error(`Stripe webhook: falha ao gravar plano: ${error.message}`);
   }
 }
 

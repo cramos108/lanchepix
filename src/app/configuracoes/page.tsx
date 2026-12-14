@@ -287,6 +287,11 @@ function SettingsForm({
             <p className="mt-1 text-xl font-black leading-tight">
               Plano Atual: {planLabel(activePlan)}
             </p>
+            {sync.planUnconfirmed ? (
+              <p className="mt-2 text-sm font-extrabold text-amber">
+                {t("sync.planUnconfirmed")}
+              </p>
+            ) : null}
           </div>
           <button
             type="button"
