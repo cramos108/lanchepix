@@ -207,28 +207,97 @@ function markVendorClaimed(userId: string): void {
   writeLs(CLAIMED_UID_KEY, userId);
 }
 
-function claimRefusalMessage(error: { message?: string } | null): string {
+function claimErrorKind(
+  error: { message?: string } | null,
+):
+  | "already_claimed"
+  | "already_used"
+  | "window_closed"
+  | "member_role"
+  | "uid_style"
+  | "not_listed"
+  | "refused" {
   const msg = (error?.message ?? "").toLowerCase();
-  if (msg.includes("vendor already claimed")) return t("pt", "storeClaim.alreadyClaimed");
-  if (msg.includes("not listed")) return t("pt", "storeClaim.notListed");
-  if (msg.includes("auth user id")) return t("pt", "storeClaim.uidStyle");
-  if (msg.includes("window closed")) return t("pt", "storeClaim.windowClosed");
-  if (msg.includes("already a member")) return t("pt", "storeClaim.memberRole");
-  if (msg.includes("already claimed a vendor")) return t("pt", "storeClaim.alreadyUsed");
+  if (msg.includes("vendor already claimed")) return "already_claimed";
+  if (msg.includes("already claimed a vendor")) return "already_used";
+  if (msg.includes("legacy claim window closed") || msg.includes("window closed")) {
+    return "window_closed";
+  }
+  if (msg.includes("already a member")) return "member_role";
+  if (msg.includes("cannot claim auth user id") || msg.includes("auth user id")) {
+    return "uid_style";
+  }
+  if (msg.includes("vendor not listed for legacy claim")) return "not_listed";
+  return "refused";
+}
+
+function claimRefusalMessage(error: { message?: string } | null): string {
+  const kind = claimErrorKind(error);
+  if (kind === "already_claimed") return t("pt", "storeClaim.alreadyClaimed");
+  if (kind === "not_listed") return t("pt", "storeClaim.notListed");
+  if (kind === "uid_style") return t("pt", "storeClaim.uidStyle");
+  if (kind === "window_closed") return t("pt", "storeClaim.windowClosed");
+  if (kind === "member_role") return t("pt", "storeClaim.memberRole");
+  if (kind === "already_used") return t("pt", "storeClaim.alreadyUsed");
   return t("pt", "storeClaim.refused");
 }
 
+async function adoptAuthUidAsVendor(
+  settings: Settings,
+  userId: string,
+): Promise<Settings> {
+  const next: Settings = {
+    ...settings,
+    vendorId: userId,
+    updatedAt: nowIso(),
+    dirty: true,
+  };
+  await db.transaction(
+    "rw",
+    db.settings,
+    db.products,
+    db.sales,
+    db.customers,
+    async () => {
+      await db.settings.put(next);
+      const products = await db.products.toArray();
+      if (products.length) {
+        await db.products.bulkPut(products.map((p) => ({ ...p, dirty: true })));
+      }
+      const sales = await db.sales.toArray();
+      if (sales.length) {
+        await db.sales.bulkPut(sales.map((s) => ({ ...s, dirty: true })));
+      }
+      const customers = await db.customers.toArray();
+      if (customers.length) {
+        await db.customers.bulkPut(customers.map((c) => ({ ...c, dirty: true })));
+      }
+    },
+  );
+  await upsertSelfOwner(userId);
+  markVendorClaimed(userId);
+  try {
+    const { invalidateMembershipCache } = await import("./sync");
+    invalidateMembershipCache();
+  } catch {
+    /* sync module may be unavailable in tests */
+  }
+  toast(t("pt", "storeClaim.adoptedUid"));
+  return next;
+}
+
 /**
- * One-time claim: keep the local vendor_id (and all Dexie/cloud rows) and
- * attach this device's auth.uid() as dono. New shops use auth.uid() as vendor_id.
- * A refused claim never changes vendor_id.
+ * One-time claim: keep a listed local vendor_id and attach auth.uid() as dono.
+ * New shops and local-only shops (RPC "vendor not listed for legacy claim")
+ * adopt auth.uid() as vendor_id so RLS can accept the push.
+ * Other refusals never change vendor_id. Helpers and paired devices skip.
  */
 export async function claimOwnerVendor(
   settings: Settings,
   userId: string,
 ): Promise<Settings> {
   if (!supabaseConfigured || !userId || !settings.vendorId) return settings;
-  if (!isOwnerDevice(settings)) return settings;
+  if (!isOwnerDevice(settings) || settings.pairedOwnerId) return settings;
 
   if (settings.vendorId === userId) {
     await upsertSelfOwner(userId);
@@ -252,6 +321,9 @@ export async function claimOwnerVendor(
   }
 
   console.error("claim_legacy_vendor:", error.message);
+  if (claimErrorKind(error) === "not_listed") {
+    return adoptAuthUidAsVendor(settings, userId);
+  }
   toast(claimRefusalMessage(error), "err");
   return settings;
 }

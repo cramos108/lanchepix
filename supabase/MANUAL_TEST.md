@@ -8,9 +8,16 @@ After the lock-down script on a **test** project (or after you say go):
 
 1. Owner A (anonymous) opens the app once. A listed pre-migration `vendor_id` is claimed. `legacy_vendor_claims.claimed_by` is A's uid and A is `dono` on `vendor_members`.
 2. Second anonymous user B calls `select public.claim_legacy_vendor('<A vendor_id>');` → `vendor already claimed`. B's local Dexie `vendor_id` does not change.
-3. B calls `select public.claim_legacy_vendor('<random uuid not in the allowlist>');` → `vendor not listed for legacy claim`. Local id unchanged.
+3. B calls `select public.claim_legacy_vendor('<random uuid not in the allowlist>');` → `vendor not listed for legacy claim`. The SQL itself does not rewrite Dexie. On the **owner app**, that same RPC error (and only that error) makes `claimOwnerVendor` adopt `auth.uid()` as `vendorId`, mark local products/sales/customers dirty, upsert `vendor_members` as `dono`, and push under the uid. Helpers (`pairedOwnerId` set) and `hydrateOwnerFromCloud` (restore) do not adopt.
 4. B calls `select public.claim_legacy_vendor(auth.uid());` → `cannot claim auth user id`. Local id unchanged.
-5. On the preview app, a refused claim shows a toast and does **not** rewrite settings to another vendor id.
+5. On the preview app, `vendor already claimed`, `already claimed a vendor`, `legacy claim window closed`, `already a member of this vendor`, and `cannot claim auth user id` toast and do **not** rewrite `vendor_id`.
+
+## Local-only owner adopt (unlisted vendor_id)
+
+After lock-down SQL on a **test** project (or after you say go), on the preview app:
+
+1. **Local-only owner with 5 products and 2 sales.** Phone has a random Dexie `vendorId` that never reached Supabase (not in `legacy_vendor_claims`). Open the app after deploy. RPC returns `vendor not listed for legacy claim`. Toast: loja ligada a esta conta. `settings.vendorId` becomes `auth.uid()`, all local products/sales/customers are `dirty`, `vendor_members` has `(uid, uid, dono)`. After sync, the 5 products and 2 sales exist in Supabase with `vendor_id = owner_id = auth.uid()`.
+2. **Phone whose legacy id was claimed by someone else.** Owner C has local `vendorId = A` (A already `claimed_by` another uid). RPC returns `vendor already claimed`. Toast, Dexie `vendorId` stays A, no `vendor_members` row for C, no push of A's catalog onto C's uid. Helper phones and restore-from-email keep today's behaviour.
 
 Also: a helper already in `vendor_members` as `gerente`/`ajudante` calling claim on that vendor → `already a member of this vendor`. One auth uid can claim at most one listed id. After `legacy_claim_config.claim_deadline` (30 days), new claims fail with `legacy claim window closed`.
 
