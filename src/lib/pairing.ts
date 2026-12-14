@@ -2,6 +2,7 @@ import {
   ATTENDANT_NAME_LS_KEY,
   cacheChefePixKey,
   CHEFE_PIX_KEY,
+  isOwnerDevice,
   LINKED_OWNER_KEY,
   PAIR_NAME_KEY,
   PAIR_OWNER_KEY,
@@ -11,6 +12,7 @@ import {
 import { db, ensureSettings } from "./db";
 import { ensureAnonymousSession } from "./deviceAuth";
 import { nowIso } from "./id";
+import { t } from "./i18n";
 import { supabase, supabaseConfigured } from "./supabase";
 import type { Settings } from "./types";
 
@@ -19,7 +21,7 @@ export const PAIR_HIDE_KEY = "pair_hide_store_totals";
 export const PAIR_ROLE_KEY = "pair_staff_role";
 export const PAIR_PRICES_KEY = "pair_allow_helper_edit_prices";
 const PAIR_FALLBACK_KEY = "pair_codes_fallback";
-const PAIR_TTL_MS = 24 * 60 * 60 * 1000;
+const PAIR_TTL_MS = 2 * 60 * 60 * 1000;
 
 const joinListeners = new Set<() => void>();
 
@@ -31,13 +33,6 @@ export function subscribePairingJoinModal(listener: () => void): () => void {
   joinListeners.add(listener);
   return () => joinListeners.delete(listener);
 }
-
-type PairingCodeRow = {
-  code: string;
-  owner_id: string;
-  metadata?: string | null;
-  chave_pix?: string | null;
-};
 
 type FallbackEntry = {
   owner_id: string;
@@ -58,6 +53,29 @@ function normalizePairRole(value?: string | null): StaffRole {
 
 function randomCode(): string {
   return String(100000 + Math.floor(Math.random() * 900000));
+}
+
+function rpcMissing(error: { message?: string; code?: string } | null): boolean {
+  const msg = (error?.message ?? "").toLowerCase();
+  const code = error?.code ?? "";
+  return (
+    code === "42883" ||
+    code === "PGRST202" ||
+    msg.includes("could not find the function") ||
+    msg.includes("function public.redeem_pairing_code") ||
+    msg.includes("schema cache")
+  );
+}
+
+function pairingFailureMessage(raw?: string | null): string | null {
+  const msg = (raw ?? "").toLowerCase();
+  if (msg.includes("pairing locked")) return t("pt", "pairing.locked");
+  if (msg.includes("code used")) return t("pt", "pairing.used");
+  if (msg.includes("code expired")) return t("pt", "pairing.expired");
+  if (msg.includes("code not found") || msg.includes("invalid code")) {
+    return t("pt", "pairing.notFound");
+  }
+  return null;
 }
 
 function parseMetadata(raw?: string | null | Record<string, unknown>): {
@@ -284,6 +302,9 @@ export async function createPairingCode(
   const ownerId = settings.vendorId;
   const storeName = settings.storeName || "Meu negócio";
   const assignedRole: StaffRole = role === "gerente" ? "gerente" : "ajudante";
+  if (assignedRole === "gerente" && !isOwnerDevice(settings)) {
+    throw new Error(t("pt", "pairing.gerenteOwnerOnly"));
+  }
   const hideStoreTotals =
     assignedRole === "gerente" ? false : settings.hideStoreTotals !== false;
   const allowHelperEditPrices = settings.allowHelperEditPrices === true;
@@ -304,7 +325,7 @@ export async function createPairingCode(
   try {
     if (!supabaseConfigured) throw new Error("Supabase não configurado");
     await ensureAnonymousSession();
-    const payload = { code, owner_id: ownerId };
+    const payload = { code, owner_id: ownerId, expires_at: expiresAt };
     const withPixCol = await supabase.from("pairing_codes").insert({
       ...payload,
       metadata: pairPayload,
@@ -376,15 +397,27 @@ export async function redeemPairingCode(
 
   try {
     if (!supabaseConfigured) throw new Error("Supabase não configurado");
-    const userId = await ensureAnonymousSession();
+    await ensureAnonymousSession();
     const redeemed = await supabase.rpc("redeem_pairing_code", { p_code: code });
-    if (!redeemed.error && redeemed.data) {
+    if (redeemed.error) {
+      const mapped = pairingFailureMessage(redeemed.error.message);
+      if (mapped) throw new Error(mapped);
+      if (rpcMissing(redeemed.error)) throw redeemed.error;
+      throw new Error(t("pt", "pairing.notFound"));
+    } else if (redeemed.data) {
       const row = redeemed.data as {
+        ok?: boolean;
+        error?: string;
         owner_id?: string;
         role?: string;
         chave_pix?: string;
         metadata?: Record<string, unknown> | string | null;
       };
+      if (row.ok === false || row.error) {
+        throw new Error(
+          pairingFailureMessage(row.error) || t("pt", "pairing.notFound"),
+        );
+      }
       if (row.owner_id) {
         ownerId = String(row.owner_id);
         const extra = parseMetadata(row.metadata);
@@ -399,56 +432,21 @@ export async function redeemPairingCode(
         ).trim();
       }
     }
-    if (!ownerId) {
-      let query = await supabase
-        .from("pairing_codes")
-        .select("code, owner_id, metadata, role, chave_pix")
-        .eq("code", code)
-        .maybeSingle();
-      if (query.error) {
-        query = await supabase
-          .from("pairing_codes")
-          .select("code, owner_id, metadata")
-          .eq("code", code)
-          .maybeSingle();
-      }
-      if (query.error) {
-        query = await supabase
-          .from("pairing_codes")
-          .select("code, owner_id")
-          .eq("code", code)
-          .maybeSingle();
-      }
-      if (query.error) throw query.error;
-      const row = query.data as (PairingCodeRow & { role?: string | null }) | null;
-      if (!row?.owner_id) throw new Error("Código não encontrado.");
-      ownerId = row.owner_id;
-      const extra = parseMetadata(row.metadata);
-      storeName = extra.store_name ?? "";
-      expiresAt = extra.expires_at ?? "";
-      allowHelperEditPrices = extra.allow_helper_edit_prices === true;
-      role = normalizePairRole(row.role || extra.role);
-      hideStoreTotals =
-        role === "gerente" ? false : extra.hide_store_totals !== false;
-      pixKeyFromCode = String(
-        extra.chave_pix || extra.pix_key || row.chave_pix || "",
-      ).trim();
-      if (userId) {
-        await supabase.from("vendor_members").upsert(
-          {
-            vendor_id: ownerId,
-            user_id: userId,
-            role: role === "gerente" ? "gerente" : "ajudante",
-          },
-          { onConflict: "vendor_id,user_id" },
-        );
-      }
-    }
   } catch (err) {
-    console.error("Pairing code select failed, trying local fallback:", err);
+    const text = err instanceof Error ? err.message : "";
+    if (
+      pairingFailureMessage(text) ||
+      text === t("pt", "pairing.used") ||
+      text === t("pt", "pairing.expired") ||
+      text === t("pt", "pairing.locked") ||
+      text === t("pt", "pairing.notFound")
+    ) {
+      throw err instanceof Error ? err : new Error(text);
+    }
+    console.error("Pairing code redeem failed, trying local fallback:", err);
     const local = lookupLocalFallback(code);
     if (!local) {
-      throw err instanceof Error ? err : new Error("Código não encontrado.");
+      throw err instanceof Error ? err : new Error(t("pt", "pairing.notFound"));
     }
     ownerId = local.owner_id;
     storeName = local.store_name;
@@ -459,8 +457,12 @@ export async function redeemPairingCode(
     pixKeyFromCode = String(local.chave_pix || local.pix_key || "").trim();
   }
 
+  if (!ownerId) {
+    throw new Error(t("pt", "pairing.notFound"));
+  }
+
   if (expiresAt && new Date(expiresAt).getTime() < Date.now()) {
-    throw new Error("Este código expirou. Peça um novo ao dono do negócio.");
+    throw new Error(t("pt", "pairing.expired"));
   }
 
   const settings = await ensureSettings();

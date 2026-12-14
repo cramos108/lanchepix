@@ -92,7 +92,10 @@ alter table public.pairing_codes add column if not exists metadata jsonb default
 alter table public.pairing_codes add column if not exists role text;
 alter table public.pairing_codes add column if not exists chave_pix text not null default '';
 alter table public.pairing_codes add column if not exists created_at timestamptz not null default now();
-alter table public.pairing_codes add column if not exists expires_at timestamptz not null default (now() + interval '24 hours');
+alter table public.pairing_codes add column if not exists expires_at timestamptz not null default (now() + interval '2 hours');
+alter table public.pairing_codes add column if not exists used_at timestamptz;
+alter table public.pairing_codes add column if not exists used_by uuid;
+alter table public.pairing_codes alter column expires_at set default (now() + interval '2 hours');
 
 do $$
 begin
@@ -139,6 +142,25 @@ create table if not exists public.vendor_members (
 
 create index if not exists vendor_members_user_idx on public.vendor_members (user_id);
 create index if not exists vendor_members_vendor_idx on public.vendor_members (vendor_id, role);
+
+-- Written only by redeem_pairing_code (security definer). No client grants.
+create table if not exists public.pairing_attempts (
+  id bigint generated always as identity primary key,
+  user_id uuid not null,
+  attempted_at timestamptz not null default now(),
+  success boolean not null default false
+);
+
+create index if not exists pairing_attempts_user_fail_idx
+  on public.pairing_attempts (user_id, attempted_at)
+  where success = false;
+
+create index if not exists pairing_attempts_fail_time_idx
+  on public.pairing_attempts (attempted_at)
+  where success = false;
+
+alter table public.pairing_attempts enable row level security;
+revoke all on table public.pairing_attempts from public, anon, authenticated;
 
 -- Allowlist of pre-migration vendor_ids. Filled once. Clients get no grants.
 create table if not exists public.legacy_vendor_claims (
@@ -407,7 +429,8 @@ begin
 end;
 $$;
 
--- Pairing: helper looks up the code and becomes a member of the owner's vendor_id.
+-- Pairing: single-use redeem with SELECT ... FOR UPDATE. Failures are
+-- returned as jsonb (not RAISE) so pairing_attempts rows commit.
 create or replace function public.redeem_pairing_code(p_code text)
 returns jsonb
 language plpgsql
@@ -421,6 +444,8 @@ declare
   assigned_role text;
   pix text;
   owner uuid;
+  fail_user int;
+  fail_global int;
 begin
   if uid is null then
     raise exception 'not authenticated';
@@ -431,23 +456,47 @@ begin
     raise exception 'invalid code';
   end if;
 
+  select count(*) into fail_user
+  from public.pairing_attempts
+  where user_id = uid
+    and success = false
+    and attempted_at > now() - interval '15 minutes';
+
+  select count(*) into fail_global
+  from public.pairing_attempts
+  where success = false
+    and attempted_at > now() - interval '15 minutes';
+
+  if fail_user >= 5 or fail_global >= 30 then
+    return jsonb_build_object('ok', false, 'error', 'pairing locked');
+  end if;
+
   select * into rec
   from public.pairing_codes
   where code = p_code
-  order by created_at desc nulls last
-  limit 1;
+  order by (used_at is null) desc, created_at desc nulls last
+  limit 1
+  for update;
 
   if not found then
-    raise exception 'code not found';
+    insert into public.pairing_attempts (user_id, success) values (uid, false);
+    return jsonb_build_object('ok', false, 'error', 'code not found');
+  end if;
+
+  if rec.used_at is not null then
+    insert into public.pairing_attempts (user_id, success) values (uid, false);
+    return jsonb_build_object('ok', false, 'error', 'code used');
   end if;
 
   if rec.expires_at is not null and rec.expires_at < now() then
-    raise exception 'code expired';
+    insert into public.pairing_attempts (user_id, success) values (uid, false);
+    return jsonb_build_object('ok', false, 'error', 'code expired');
   end if;
 
   owner := rec.owner_id;
   if owner is null then
-    raise exception 'code has no owner';
+    insert into public.pairing_attempts (user_id, success) values (uid, false);
+    return jsonb_build_object('ok', false, 'error', 'code not found');
   end if;
 
   if rec.metadata is not null then
@@ -475,7 +524,16 @@ begin
     set role = excluded.role,
         updated_at = now();
 
+  update public.pairing_codes
+  set used_at = now(),
+      used_by = uid
+  where id = rec.id
+     or (rec.id is null and code = rec.code and used_at is null);
+
+  insert into public.pairing_attempts (user_id, success) values (uid, true);
+
   return jsonb_build_object(
+    'ok', true,
     'code', rec.code,
     'owner_id', owner,
     'role', assigned_role,
@@ -550,7 +608,7 @@ begin
       and tablename in (
         'products', 'sales', 'customers', 'settings',
         'pairing_codes', 'device_sessions', 'store_pairs', 'vendor_members',
-        'legacy_vendor_claims', 'legacy_claim_config'
+        'legacy_vendor_claims', 'legacy_claim_config', 'pairing_attempts'
       )
   loop
     execute format('drop policy if exists %I on %I.%I', r.policyname, r.schemaname, r.tablename);
@@ -562,6 +620,7 @@ alter table public.sales enable row level security;
 alter table public.customers enable row level security;
 alter table public.settings enable row level security;
 alter table public.pairing_codes enable row level security;
+alter table public.pairing_attempts enable row level security;
 alter table public.device_sessions enable row level security;
 alter table public.vendor_members enable row level security;
 alter table public.legacy_vendor_claims enable row level security;
@@ -680,19 +739,32 @@ create policy "settings_delete_dono" on public.settings
   for delete to authenticated
   using (public.vendor_member_role(vendor_id) = 'dono');
 
--- pairing_codes: owners write; redeem happens via redeem_pairing_code()
-create policy "pairing_codes_select_member" on public.pairing_codes
+-- pairing_codes: dono/gerente read; helpers never. Redeem is RPC-only.
+-- Only dono may insert/update a gerente code.
+create policy "pairing_codes_select_owner_mgr" on public.pairing_codes
   for select to authenticated
-  using (public.is_vendor_member(owner_id));
+  using (public.vendor_member_role(owner_id) in ('dono', 'gerente'));
 
 create policy "pairing_codes_insert_owner_mgr" on public.pairing_codes
   for insert to authenticated
-  with check (public.vendor_member_role(owner_id) in ('dono', 'gerente'));
+  with check (
+    public.vendor_member_role(owner_id) = 'dono'
+    or (
+      public.vendor_member_role(owner_id) = 'gerente'
+      and coalesce(role, 'ajudante') = 'ajudante'
+    )
+  );
 
 create policy "pairing_codes_update_owner_mgr" on public.pairing_codes
   for update to authenticated
   using (public.vendor_member_role(owner_id) in ('dono', 'gerente'))
-  with check (public.vendor_member_role(owner_id) in ('dono', 'gerente'));
+  with check (
+    public.vendor_member_role(owner_id) = 'dono'
+    or (
+      public.vendor_member_role(owner_id) = 'gerente'
+      and coalesce(role, 'ajudante') = 'ajudante'
+    )
+  );
 
 create policy "pairing_codes_delete_owner_mgr" on public.pairing_codes
   for delete to authenticated
@@ -754,6 +826,7 @@ revoke all on table public.device_sessions from anon, public;
 revoke all on table public.vendor_members from anon, public;
 revoke all on table public.legacy_vendor_claims from public, anon, authenticated;
 revoke all on table public.legacy_claim_config from public, anon, authenticated;
+revoke all on table public.pairing_attempts from public, anon, authenticated;
 
 do $$
 begin
@@ -816,7 +889,7 @@ begin
     and tablename in (
       'products', 'sales', 'customers', 'settings',
       'pairing_codes', 'device_sessions', 'store_pairs', 'vendor_members',
-      'legacy_vendor_claims', 'legacy_claim_config'
+      'legacy_vendor_claims', 'legacy_claim_config', 'pairing_attempts'
     )
     and (
       coalesce(qual, '') = 'true'
@@ -864,6 +937,17 @@ begin
   if bad is not null then
     raise exception 'device_sessions write still allows device_id = auth.uid(): %', bad;
   end if;
+
+  select string_agg(format('%s.%s', tablename, policyname), '; ')
+  into bad
+  from pg_policies
+  where schemaname = 'public'
+    and tablename = 'pairing_codes'
+    and cmd = 'SELECT'
+    and coalesce(qual, '') like '%is_vendor_member%';
+  if bad is not null then
+    raise exception 'pairing_codes SELECT still allows helpers via is_vendor_member: %', bad;
+  end if;
 end $$;
 
 -- ---------------------------------------------------------------------------
@@ -880,6 +964,10 @@ end $$;
 --   5. update own settings.plan to 'pro'/'equipe' → plan stays OLD.plan
 --   6. insert device_sessions with owner_id = A → RLS failure
 --   7. Owner A and a paired helper still sync products/sales/customers/settings
+-- Pairing:
+--   8. Redeem a code twice → second returns code used
+--   9. Six wrong 6-digit guesses as one uid → pairing locked
+--  10. Helper SELECT pairing_codes → no rows
 -- Local Dexie vendor_id on that device must stay unchanged.
 -- Full steps: supabase/MANUAL_TEST.md
 -- ---------------------------------------------------------------------------

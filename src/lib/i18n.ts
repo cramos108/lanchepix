@@ -147,6 +147,11 @@ const DICT: Record<Lang, Record<string, string>> = {
     "storeClaim.windowClosed": "O prazo para vincular lojas antigas encerrou. Os dados locais ficam neste celular.",
     "storeClaim.memberRole": "Esta conta já entra nesta loja como ajudante. Peça um código novo ao dono.",
     "storeClaim.alreadyUsed": "Esta conta já vinculou outra loja. Os dados locais ficam neste celular.",
+    "pairing.used": "Este código já foi usado. Peça um novo ao dono.",
+    "pairing.expired": "Este código expirou. Peça um novo ao dono.",
+    "pairing.locked": "Muitas tentativas. Espere 15 minutos e peça um código novo ao dono.",
+    "pairing.notFound": "Código não encontrado. Confira os 6 dígitos.",
+    "pairing.gerenteOwnerOnly": "Só o dono gera código de gerente.",
   },
   en: {
     "nav.sell": "Sell",
@@ -292,6 +297,11 @@ const DICT: Record<Lang, Record<string, string>> = {
     "storeClaim.windowClosed": "The window to claim old stores has closed. Local data stays on this phone.",
     "storeClaim.memberRole": "This account already joins this store as a helper. Ask the owner for a new code.",
     "storeClaim.alreadyUsed": "This account already claimed another store. Local data stays on this phone.",
+    "pairing.used": "This code was already used. Ask the owner for a new one.",
+    "pairing.expired": "This code expired. Ask the owner for a new one.",
+    "pairing.locked": "Too many tries. Wait 15 minutes and ask the owner for a new code.",
+    "pairing.notFound": "Code not found. Check the 6 digits.",
+    "pairing.gerenteOwnerOnly": "Only the owner can create a manager code.",
   },
   es: {
     "nav.sell": "Vender",
@@ -437,6 +447,11 @@ const DICT: Record<Lang, Record<string, string>> = {
     "storeClaim.windowClosed": "El plazo para vincular tiendas antiguas cerró. Los datos locales quedan en este celular.",
     "storeClaim.memberRole": "Esta cuenta ya entra en esta tienda como ayudante. Pide un código nuevo al dueño.",
     "storeClaim.alreadyUsed": "Esta cuenta ya vinculó otra tienda. Los datos locales quedan en este celular.",
+    "pairing.used": "Este código ya fue usado. Pide uno nuevo al dueño.",
+    "pairing.expired": "Este código venció. Pide uno nuevo al dueño.",
+    "pairing.locked": "Demasiados intentos. Espera 15 minutos y pide un código nuevo al dueño.",
+    "pairing.notFound": "Código no encontrado. Revisa los 6 dígitos.",
+    "pairing.gerenteOwnerOnly": "Solo el dueño genera código de gerente.",
   },
 };
 

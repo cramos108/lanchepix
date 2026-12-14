@@ -558,7 +558,7 @@ function SettingsForm({
         <section className="rounded-3xl border-2 border-sun bg-surface p-4">
           <h2 className="text-lg font-black">Conectar Novo Aparelho / Ajudante</h2>
           <p className="mt-1 text-sm font-bold text-muted">
-            Gere um código de 6 dígitos (válido por 24 horas) ou um QR. O ajudante
+            Gere um código de 6 dígitos (válido por 2 horas) ou um QR. O ajudante
             entra sem login da conta principal.
           </p>
           {isOwnerDevice(settings) ? (

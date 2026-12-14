@@ -9,7 +9,9 @@
 -- RPC is safe to leave in place while using(true) is back.
 -- Drops owner_id/plan triggers so the restored using(true) policies match
 -- pre-lockdown write behavior. Policy loop also drops vendor_id-only names
--- (products_* / sales_* / customers_* / settings_* / device_sessions_*).
+-- (products_* / sales_* / customers_* / settings_* / device_sessions_*)
+-- and pairing_codes_select_owner_mgr.
+-- Restores 24h pairing_codes.expires_at default. Leaves used_at/used_by.
 
 drop trigger if exists products_force_owner_id on public.products;
 drop trigger if exists sales_force_owner_id on public.sales;
@@ -29,7 +31,7 @@ begin
       and tablename in (
         'products', 'sales', 'customers', 'settings',
         'pairing_codes', 'device_sessions', 'store_pairs', 'vendor_members',
-        'legacy_vendor_claims', 'legacy_claim_config'
+        'legacy_vendor_claims', 'legacy_claim_config', 'pairing_attempts'
       )
   loop
     execute format('drop policy if exists %I on %I.%I', r.policyname, r.schemaname, r.tablename);
@@ -110,6 +112,21 @@ grant select, insert, update, delete on
   public.pairing_codes
 to anon, authenticated;
 
+do $$
+begin
+  if exists (
+    select 1 from information_schema.columns
+    where table_schema = 'public'
+      and table_name = 'pairing_codes'
+      and column_name = 'expires_at'
+  ) then
+    execute $d$
+      alter table public.pairing_codes
+        alter column expires_at set default (now() + interval '24 hours')
+    $d$;
+  end if;
+end $$;
+
 -- Optional: keep vendor_members / RPCs / claim allowlist in place (harmless
 -- while using(true) is back). Uncomment to remove them too.
 -- drop function if exists public.lanchepix_settings_lock_plan();
@@ -120,6 +137,9 @@ to anon, authenticated;
 -- drop function if exists public.can_access_vendor(uuid, uuid);
 -- drop function if exists public.vendor_member_role(uuid);
 -- drop function if exists public.is_vendor_member(uuid);
+-- drop table if exists public.pairing_attempts;
+-- alter table public.pairing_codes drop column if exists used_at;
+-- alter table public.pairing_codes drop column if exists used_by;
 -- drop table if exists public.legacy_vendor_claims;
 -- drop table if exists public.legacy_claim_config;
 -- drop table if exists public.vendor_members;

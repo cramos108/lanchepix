@@ -23,6 +23,15 @@ As authenticated user B (not a member of vendor A):
 3. `insert into public.device_sessions (device_id, owner_id, role) values (auth.uid(), '<A>', 'dono');` → RLS failure.
 4. Owner A still syncs products, sales, customers, and settings. A paired helper still reads the catalog, records sales, and (if allowed) edits prices. Helper catalog inserts stay blocked unless role is `dono`/`gerente`.
 
+## Pairing (single-use, 2h, rate limit)
+
+Keep the 6-digit UX. After the lock-down script on a **test** project:
+
+1. Owner A generates a code. Helper B redeems it once and joins. B redeems the same code again → `code used` / toast "Este código já foi usado."
+2. As one anonymous session, submit six wrong 6-digit codes. The sixth returns `pairing locked` (generic lockout, no remaining-attempt count). Wait 15 minutes or use a new uid.
+3. As helper B, `select * from public.pairing_codes;` returns no rows. `dono`/`gerente` can still read their own codes.
+4. Gerente cannot insert a row with `role = 'gerente'`. Dono can. New codes expire in 2 hours.
+
 ## Store backup (preview, live policies still open)
 
 1. Owner-only **Proteger minha loja** converts anonymous → email; uid stays the same.
