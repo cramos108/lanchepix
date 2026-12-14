@@ -92,7 +92,11 @@ export async function sendRestoreOtp(email: string): Promise<void> {
   if (error) throw new Error(authErrorMessage(error, "Não deu para enviar o código."));
 }
 
-export async function verifyRestoreOtp(email: string, code: string): Promise<Settings> {
+export async function verifyRestoreOtp(
+  email: string,
+  code: string,
+  opts?: { discardDirty?: boolean },
+): Promise<Settings> {
   if (!supabaseConfigured) throw new Error("Sem conexão com o servidor.");
   const trimmed = email.trim().toLowerCase();
   const token = normalizeOtp(code);
@@ -107,7 +111,7 @@ export async function verifyRestoreOtp(email: string, code: string): Promise<Set
   }
   setAnonymousSignInBlocked(true);
   resetDeviceAuthCache();
-  const settings = await hydrateOwnerFromCloud(data.user.id);
+  const settings = await hydrateOwnerFromCloud(data.user.id, opts);
   setPendingBackupEmail("");
   await refreshAuthSnapshot();
   return settings;

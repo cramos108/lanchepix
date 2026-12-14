@@ -38,3 +38,13 @@ Keep the 6-digit UX. After the lock-down script on a **test** project:
 2. **Já tenho uma loja** on first launch and in Configurações: email OTP code (PWA), then Dexie rehydrates.
 3. Helpers never see backup/restore; they re-pair as today.
 4. After 10 sales without backup, the banner appears; dismiss lasts 7 days.
+
+## Data-loss guards (sync / pairing / restore)
+
+Do this on the preview app. Do not run SQL on production. Local Dexie stays until a confirmed `vendor_members` row exists for `auth.uid()` on the active owner id.
+
+1. **Legacy helper with 3 unsynced sales re-pairs and the sales arrive.** Helper phone still has `linked_owner_id` from old pairing (no `vendor_members` row). Record 3 sales while offline (or while not a member). Catalog pull must not wipe them; console shows `sync pull skipped: empty list without confirmed membership`. Banner: "Peça um novo código ao dono para reconectar". Owner generates a new 6-digit code. Helper redeems it. The 3 dirty sales push under the new membership and appear on the owner's history.
+
+2. **Owner before claim keeps its local catalog.** Owner phone has a local catalog, no `vendor_members` dono row yet (claim not done). Cloud product list is empty (RLS). Open the app / tap sync. Local products stay. Sync state shows "Ainda não vinculado" / "Not linked yet". Console: one-line skip log. After a successful claim, the next pull may replace with the cloud catalog.
+
+3. **Restore on a phone with dirty rows warns first.** Phone has at least one local sale with `dirty=true`. Configurações → Já tenho uma loja (or first-launch restore). Enter email + code. Before the OTP is consumed, the app tries to push; if that fails, a confirm dialog: offline sales have not synced yet, with "Continuar e perder essas vendas?". Cancel keeps local data. Confirm (`discardDirty`) then hydrates the restored shop. Pairing/disconnect never offer that confirm: they stop and show the unsynced message.

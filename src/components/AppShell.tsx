@@ -18,6 +18,7 @@ import { useHideBalances } from "@/components/Money";
 import { MasterSettingsProvider } from "@/components/MasterSettingsProvider";
 import { MetaAppPixel } from "@/components/MetaAppPixel";
 import { PairingJoinModal } from "@/components/PairingJoinModal";
+import { HelperReconnectBanner } from "@/components/HelperReconnectBanner";
 import { StoreBackupBanner } from "@/components/StoreBackupBanner";
 import { StoreLaunchModal } from "@/components/StoreLaunchModal";
 import { TutorialModal, useTutorial } from "@/components/TutorialModal";
@@ -279,6 +280,10 @@ export function AppShell({ children }: { children: React.ReactNode }) {
               <span className="rounded-full border-2 border-sky px-2 py-1 text-[11px] font-black uppercase text-sky">
                 Sync
               </span>
+            ) : sync.linkState === "not_linked" ? (
+              <span className="rounded-full border-2 border-amber px-2 py-1 text-[11px] font-black uppercase text-amber">
+                {t("sync.notLinked")}
+              </span>
             ) : planBadge(settings) ? (
               <span className="rounded-full border-2 border-mint px-2 py-1 text-[11px] font-black uppercase text-mint">
                 Online
@@ -358,6 +363,10 @@ export function AppShell({ children }: { children: React.ReactNode }) {
         <div className="print-hidden border-b-2 border-amber bg-amber px-4 py-2 text-center text-sm font-extrabold text-sunink">
           Sem internet — tudo continua salvo neste celular.
         </div>
+      ) : null}
+
+      {isStaffDevice(settings) && sync.linkState === "not_linked" ? (
+        <HelperReconnectBanner />
       ) : null}
 
       {ownerNeedsBackup(authSnapshot, settings) &&

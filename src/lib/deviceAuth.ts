@@ -278,7 +278,12 @@ export async function resolveOwnerVendorId(userId: string): Promise<string> {
 }
 
 /** After email OTP: point Dexie at the restored vendor and pull cloud data. */
-export async function hydrateOwnerFromCloud(userId: string): Promise<Settings> {
+export async function hydrateOwnerFromCloud(
+  userId: string,
+  opts?: { discardDirty?: boolean },
+): Promise<Settings> {
+  const { assertSafeToReplaceLocal } = await import("./sync");
+  await assertSafeToReplaceLocal(opts);
   resetDeviceAuthCache();
   const vendorId = await resolveOwnerVendorId(userId);
   const current = await ensureSettings(vendorId);

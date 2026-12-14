@@ -49,7 +49,26 @@ export function StoreRestoreForm({
     }
     setBusy(true);
     try {
-      await verifyRestoreOtp(email, code);
+      const { countDirtyLocalRows, pushDirtyRows } = await import("@/lib/sync");
+      let discardDirty = false;
+      if ((await countDirtyLocalRows()) > 0) {
+        try {
+          await pushDirtyRows();
+        } catch {
+          /* still dirty — warn before consuming the OTP */
+        }
+        if ((await countDirtyLocalRows()) > 0) {
+          const ok = window.confirm(
+            `${t("sync.unsyncedDirty")}\n\n${t("sync.loseDirtyConfirm")}`,
+          );
+          if (!ok) {
+            setError(t("sync.unsyncedDirty"));
+            return;
+          }
+          discardDirty = true;
+        }
+      }
+      await verifyRestoreOtp(email, code, { discardDirty });
       toast(t("storeRestore.success"));
       onRestored?.();
       window.location.assign("/");

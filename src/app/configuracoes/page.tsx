@@ -237,6 +237,7 @@ function SettingsForm({
   useEffect(() => subscribeSync(() => {
     const s = getSyncState();
     if (s.running) setSyncLabel("Sincronizando…");
+    else if (s.linkState === "not_linked") setSyncLabel(t("sync.notLinked"));
     else if (s.lastError) setSyncLabel("Falhou — tocar de novo");
     else setSyncLabel("Sincronizar agora");
   }), []);

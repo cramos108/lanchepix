@@ -505,19 +505,29 @@ export async function redeemPairingCode(
     next.deviceRole === "gerente" ? "gerente" : "ajudante",
     name,
   );
-  await db.transaction("rw", db.products, db.sales, db.customers, db.settings, async () => {
-    await db.products.clear();
-    await db.sales.clear();
-    await db.customers.clear();
-    await db.settings.put(next);
-  });
+  await db.settings.put(next);
   try {
     const { persistActivePlan } = await import("./plan");
     persistActivePlan("negocio");
   } catch {
     /* ignore */
   }
-  const { pushAndPull, refetchOwnerSettings, refetchOwnerProducts } = await import("./sync");
+  const {
+    assertSafeToReplaceLocal,
+    invalidateMembershipCache,
+    isUnsyncedDirtyError,
+    pushAndPull,
+    refetchOwnerSettings,
+    refetchOwnerProducts,
+  } = await import("./sync");
+  invalidateMembershipCache();
+  try {
+    await assertSafeToReplaceLocal();
+  } catch (err) {
+    if (!isUnsyncedDirtyError(err)) throw err;
+    const { toast } = await import("./toast");
+    toast(err instanceof Error ? err.message : t("pt", "sync.unsyncedDirty"), "err");
+  }
   await pushAndPull();
   const inherited = await refetchOwnerSettings().catch(() => undefined);
   if (inherited?.pixKey) cacheChefePixKey(inherited.pixKey);
@@ -526,6 +536,8 @@ export async function redeemPairingCode(
 }
 
 export async function disconnectAttendant(): Promise<Settings> {
+  const { assertSafeToReplaceLocal } = await import("./sync");
+  await assertSafeToReplaceLocal();
   const settings = await ensureSettings();
   clearPairLocal();
   try {

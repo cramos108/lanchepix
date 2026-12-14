@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useState, useSyncExternalStore } from "react";
 import Link from "next/link";
 import { useLiveQuery } from "dexie-react-hooks";
 import { useRouter } from "next/navigation";
@@ -28,7 +28,8 @@ import { digitsOnly, maskWhatsAppContactInput } from "@/lib/phone";
 import { openPaidSaleWhatsApp, paymentReminderMessage, waLink } from "@/lib/whatsapp";
 import { toast } from "@/lib/toast";
 import { loadCartQty, saveCartQty } from "@/lib/persist";
-import { refetchOwnerProducts, refetchOwnerSettings } from "@/lib/sync";
+import { openPairingJoinModal } from "@/lib/pairing";
+import { getSyncState, refetchOwnerProducts, refetchOwnerSettings, subscribeSync } from "@/lib/sync";
 import {
   canEditPrices,
   canSeeFinances,
@@ -92,6 +93,9 @@ export default function VenderPage() {
   const sales = useLiveQuery(() => db.sales.toArray(), []);
   const customerCount = useLiveQuery(() => db.customers.count(), []) ?? 0;
   const settings = useLiveQuery(() => db.settings.get("app"), []);
+  const sync = useSyncExternalStore(subscribeSync, getSyncState, getSyncState);
+  const helperNeedsRepair =
+    isStaffDevice(settings) && sync.linkState === "not_linked";
   const [category, setCategory] = useState<string>("Todos");
   const [qtyById, setQtyById] = useState<Record<string, number>>(() => loadCartQty());
   const [draft, setDraft] = useState<Draft | null>(null);
@@ -385,14 +389,20 @@ export default function VenderPage() {
 
       {products && products.length === 0 ? (
         <EmptyState
-          title={t("sell.empty")}
+          title={helperNeedsRepair ? t("sync.helperRepair") : t("sell.empty")}
           text={
-            isStaffDevice(settings)
-              ? catalogError || t("catalog.empty")
-              : t("sell.emptyHint")
+            helperNeedsRepair
+              ? t("sell.emptyStaff")
+              : isStaffDevice(settings)
+                ? catalogError || t("catalog.empty")
+                : t("sell.emptyHint")
           }
           action={
-            isStaffDevice(settings) ? (
+            helperNeedsRepair ? (
+              <Button onClick={() => openPairingJoinModal()}>
+                {t("sync.helperRepairCta")}
+              </Button>
+            ) : isStaffDevice(settings) ? (
               <Button
                 variant="line"
                 disabled={refreshing}

@@ -8,7 +8,8 @@ import {
   staffRole,
 } from "./account";
 import { db, ensureSettings } from "./db";
-import { ensureAnonymousSession } from "./deviceAuth";
+import { ensureAnonymousSession, ensureDeviceAuth } from "./deviceAuth";
+import { t } from "./i18n";
 import { backupCatalog, clearCatalogBackup, isOfflineError } from "./persist";
 import { supabase, supabaseConfigured } from "./supabase";
 import { normalizeCurrency, normalizeLang } from "./locale";
@@ -29,11 +30,87 @@ let productFetchLock: Promise<number> | null = null;
 let liveRealtime: { ownerId: string; stop: () => void } | null = null;
 let lastError: string | null = null;
 let lastSyncAt: string | null = null;
+let linkState: "ok" | "not_linked" = "ok";
 
 const listeners = new Set<() => void>();
 
+export type SyncLinkState = "ok" | "not_linked";
+
 export function getSyncState() {
-  return { running, lastError, lastSyncAt };
+  return { running, lastError, lastSyncAt, linkState };
+}
+
+export class UnsyncedDirtyError extends Error {
+  constructor(message?: string) {
+    super(message || t("pt", "sync.unsyncedDirty"));
+    this.name = "UnsyncedDirtyError";
+  }
+}
+
+export function isUnsyncedDirtyError(err: unknown): boolean {
+  return (
+    err instanceof UnsyncedDirtyError ||
+    (err instanceof Error && err.name === "UnsyncedDirtyError")
+  );
+}
+
+let membershipCache: { key: string; ok: boolean; at: number } | null = null;
+const MEMBERSHIP_TTL_MS = 15_000;
+
+export function invalidateMembershipCache(): void {
+  membershipCache = null;
+}
+
+/** True when vendor_members has a row for auth.uid() on this owner/vendor id. */
+export async function hasConfirmedMembership(ownerId: string): Promise<boolean> {
+  const id = ownerId.trim();
+  if (!id || !supabaseConfigured) return false;
+  const { data: auth } = await supabase.auth.getUser();
+  const uid = auth.user?.id?.trim() || "";
+  if (!uid) return false;
+  const key = `${uid}:${id}`;
+  if (
+    membershipCache &&
+    membershipCache.key === key &&
+    Date.now() - membershipCache.at < MEMBERSHIP_TTL_MS
+  ) {
+    return membershipCache.ok;
+  }
+  const { data, error } = await supabase
+    .from("vendor_members")
+    .select("role")
+    .eq("vendor_id", id)
+    .eq("user_id", uid)
+    .maybeSingle();
+  const ok = !error && Boolean(data?.role);
+  membershipCache = { key, ok, at: Date.now() };
+  return ok;
+}
+
+export async function countDirtyLocalRows(): Promise<number> {
+  const [products, sales, customers] = await Promise.all([
+    db.products.filter((p) => Boolean(p.dirty)).count(),
+    db.sales.filter((s) => Boolean(s.dirty)).count(),
+    db.customers.filter((c) => Boolean(c.dirty)).count(),
+  ]);
+  return products + sales + customers;
+}
+
+function skipEmptyPull(table: string, ownerId: string): void {
+  console.log(
+    "sync pull skipped: empty list without confirmed membership",
+    table,
+    ownerId,
+  );
+  linkState = "not_linked";
+  lastError = t("pt", "sync.notLinked");
+  emit();
+}
+
+async function allowEmptyReplace(ownerId: string, table: string): Promise<boolean> {
+  if (await hasConfirmedMembership(ownerId)) return true;
+  skipEmptyPull(table, ownerId);
+  return false;
 }
 
 export function subscribeSync(listener: () => void): () => void {
@@ -402,100 +479,99 @@ async function fetchProductsByOwnerId(currentUserId?: string | null) {
   return { data, error, activeOwnerId };
 }
 
-async function applyFetchedProducts(rows: RemoteProduct[]): Promise<void> {
+async function applyFetchedProducts(
+  rows: RemoteProduct[],
+  ownerId: string,
+): Promise<void> {
   const byId = new Map<string, RemoteProduct>();
   for (const row of rows) {
     if (!row?.id || row.deleted_at) continue;
     byId.set(row.id, row);
   }
-  const unique = Array.from(new Map([...byId.values()].map((item) => [item.id, item])).values()).map(
-    fromRemoteProduct,
-  );
+  const unique = Array.from(byId.values()).map(fromRemoteProduct);
+  if (unique.length === 0 && !(await allowEmptyReplace(ownerId, "products"))) {
+    return;
+  }
   await db.transaction("rw", db.products, async () => {
+    const dirty = (await db.products.toArray()).filter((p) => Boolean(p.dirty));
     await db.products.clear();
     if (unique.length) await db.products.bulkPut(unique);
+    for (const local of dirty) {
+      await db.products.put({ ...local, dirty: true });
+    }
   });
   clearCatalogBackup();
   await backupCatalog();
 }
 
-export async function pushAndPull(): Promise<void> {
-  if (running || !supabaseConfigured) return;
-  if (typeof navigator !== "undefined" && !navigator.onLine) return;
-  await ensureAnonymousSession();
-  running = true;
-  lastError = null;
-  emit();
-  try {
-    const settings = await ensureSettings();
-    const vendorId = getActiveOwnerId(settings);
-    const activeOwnerId = vendorId;
-    const staff = !isOwnerDevice(settings);
-    const role = staffRole(settings);
+async function pushDirtyNow(settings: Settings): Promise<void> {
+  const vendorId = getActiveOwnerId(settings);
+  const activeOwnerId = vendorId;
+  const role = staffRole(settings);
 
-    const dirtyProducts = await db.products.filter((p) => Boolean(p.dirty)).toArray();
-    if (dirtyProducts.length && role !== "ajudante") {
-      const currentUserId = settings.vendorId;
-      if (!currentUserId) {
-        console.error("PRODUCT INSERT BLOCKED: currentUser.id is missing. owner_id was not set.");
+  const dirtyProducts = await db.products.filter((p) => Boolean(p.dirty)).toArray();
+  if (dirtyProducts.length && role !== "ajudante") {
+    const currentUserId = settings.vendorId;
+    if (!currentUserId) {
+      console.error("PRODUCT INSERT BLOCKED: currentUser.id is missing. owner_id was not set.");
+    }
+    const { error } = await upsertOwned(
+      "products",
+      dirtyProducts.map((p) => toRemoteProduct(currentUserId || activeOwnerId, p)),
+    );
+    if (error) throw error;
+    await db.transaction("rw", db.products, async () => {
+      for (const p of dirtyProducts) {
+        const current = await db.products.get(p.id);
+        if (current && current.updatedAt === p.updatedAt) {
+          await db.products.put({ ...current, dirty: false });
+        }
       }
-      const { error } = await upsertOwned(
-        "products",
-        dirtyProducts.map((p) => toRemoteProduct(currentUserId || activeOwnerId, p)),
-      );
-      if (error) throw error;
-      await db.transaction("rw", db.products, async () => {
-        for (const p of dirtyProducts) {
-          const current = await db.products.get(p.id);
-          if (current && current.updatedAt === p.updatedAt) {
-            await db.products.put({ ...current, dirty: false });
-          }
-        }
-      });
-    }
+    });
+  }
 
-    const dirtySales = await db.sales.filter((s) => Boolean(s.dirty)).toArray();
-    if (dirtySales.length) {
-      const saleOwnerId = isOwnerDevice(settings)
-        ? settings.vendorId
-        : chefeOwnerIdForSales(settings);
-      if (!saleOwnerId) throw new Error("owner_id (ID do Chefe) ausente.");
-      const { error } = await upsertOwned(
-        "sales",
-        dirtySales.map((s) => ({
-          ...toRemoteSale(saleOwnerId, s),
-          owner_id: saleOwnerId,
-        })),
-      );
-      if (error) throw error;
-      await db.transaction("rw", db.sales, async () => {
-        for (const s of dirtySales) {
-          const current = await db.sales.get(s.id);
-          if (current && current.updatedAt === s.updatedAt) {
-            await db.sales.put({ ...current, dirty: false });
-          }
+  const dirtySales = await db.sales.filter((s) => Boolean(s.dirty)).toArray();
+  if (dirtySales.length) {
+    const saleOwnerId = isOwnerDevice(settings)
+      ? settings.vendorId
+      : chefeOwnerIdForSales(settings);
+    if (!saleOwnerId) throw new Error("owner_id (ID do Chefe) ausente.");
+    const { error } = await upsertOwned(
+      "sales",
+      dirtySales.map((s) => ({
+        ...toRemoteSale(saleOwnerId, s),
+        owner_id: saleOwnerId,
+      })),
+    );
+    if (error) throw error;
+    await db.transaction("rw", db.sales, async () => {
+      for (const s of dirtySales) {
+        const current = await db.sales.get(s.id);
+        if (current && current.updatedAt === s.updatedAt) {
+          await db.sales.put({ ...current, dirty: false });
         }
-      });
-    }
+      }
+    });
+  }
 
-    const dirtyCustomers = await db.customers.filter((c) => Boolean(c.dirty)).toArray();
-    if (dirtyCustomers.length) {
-      const { error } = await upsertOwned(
-        "customers",
-        dirtyCustomers.map((c) => toRemoteCustomer(activeOwnerId, c)),
-      );
-      if (error) throw error;
-      await db.transaction("rw", db.customers, async () => {
-        for (const c of dirtyCustomers) {
-          const current = await db.customers.get(c.id);
-          if (current && current.updatedAt === c.updatedAt) {
-            await db.customers.put({ ...current, dirty: false });
-          }
+  const dirtyCustomers = await db.customers.filter((c) => Boolean(c.dirty)).toArray();
+  if (dirtyCustomers.length) {
+    const { error } = await upsertOwned(
+      "customers",
+      dirtyCustomers.map((c) => toRemoteCustomer(activeOwnerId, c)),
+    );
+    if (error) throw error;
+    await db.transaction("rw", db.customers, async () => {
+      for (const c of dirtyCustomers) {
+        const current = await db.customers.get(c.id);
+        if (current && current.updatedAt === c.updatedAt) {
+          await db.customers.put({ ...current, dirty: false });
         }
-      });
-    }
+      }
+    });
+  }
 
-    if (settings.dirty && isOwnerDevice(settings)) {
+  if (settings.dirty && isOwnerDevice(settings)) {
       const full = toRemoteSettings(settings);
       let { error } = await supabase
         .from("settings")
@@ -530,6 +606,66 @@ export async function pushAndPull(): Promise<void> {
         await db.settings.put({ ...current, dirty: false });
       }
     }
+}
+
+export async function pushDirtyRows(): Promise<void> {
+  if (!supabaseConfigured) throw new Error("Sem conexão com o servidor.");
+  await ensureDeviceAuth();
+  const settings = await ensureSettings();
+  await pushDirtyNow(settings);
+}
+
+export async function assertSafeToReplaceLocal(opts?: {
+  discardDirty?: boolean;
+}): Promise<void> {
+  if (opts?.discardDirty) return;
+  if ((await countDirtyLocalRows()) === 0) return;
+  try {
+    await pushDirtyRows();
+  } catch {
+    console.log("local replace skipped: unsynced dirty rows remain");
+    throw new UnsyncedDirtyError();
+  }
+  if ((await countDirtyLocalRows()) > 0) {
+    console.log("local replace skipped: unsynced dirty rows remain");
+    throw new UnsyncedDirtyError();
+  }
+}
+
+export async function pushAndPull(): Promise<void> {
+  if (running || !supabaseConfigured) return;
+  if (typeof navigator !== "undefined" && !navigator.onLine) return;
+  await ensureDeviceAuth();
+  running = true;
+  lastError = null;
+  emit();
+  try {
+    const settings = await ensureSettings();
+    const vendorId = getActiveOwnerId(settings);
+    const activeOwnerId = vendorId;
+    const staff = !isOwnerDevice(settings);
+    invalidateMembershipCache();
+    const member = await hasConfirmedMembership(activeOwnerId);
+
+    try {
+      await pushDirtyNow(settings);
+    } catch (err) {
+      if (!member) {
+        console.log(
+          "sync pull skipped: no confirmed membership after push failure",
+          activeOwnerId,
+        );
+        linkState = "not_linked";
+        lastError = t("pt", "sync.notLinked");
+      } else {
+        throw err;
+      }
+    }
+
+    if (!member && staff) {
+      linkState = "not_linked";
+      lastError = t("pt", "sync.notLinked");
+    }
 
     const { data: remoteProducts, error: pErr } = await fetchProductsByOwnerId(
       settings.vendorId,
@@ -539,12 +675,14 @@ export async function pushAndPull(): Promise<void> {
       throw new Error(remoteErrorMessage(pErr) || pErr.message || "products fetch failed");
     }
     if (remoteProducts) {
-      await applyFetchedProducts(remoteProducts as RemoteProduct[]);
+      await applyFetchedProducts(remoteProducts as RemoteProduct[], activeOwnerId);
     }
 
     const { data: remoteSales, error: sErr } = await querySalesByOwnerId(activeOwnerId);
     if (sErr) throw sErr;
-    if (remoteSales) {
+    if (!remoteSales?.length) {
+      if (!member) skipEmptyPull("sales", activeOwnerId);
+    } else {
       for (const row of remoteSales as RemoteSale[]) {
         const local = await db.sales.get(row.id);
         if (!local || (!local.dirty && isNewer(row.updated_at, local.updatedAt))) {
@@ -558,7 +696,9 @@ export async function pushAndPull(): Promise<void> {
       .select("*")
       .eq("owner_id", activeOwnerId);
     if (cErr) throw cErr;
-    if (remoteCustomers) {
+    if (!remoteCustomers?.length) {
+      if (!member) skipEmptyPull("customers", activeOwnerId);
+    } else {
       const rows = remoteCustomers as RemoteCustomer[];
       if (staff) {
         const keep = new Set(rows.map((r) => r.id));
@@ -610,7 +750,11 @@ export async function pushAndPull(): Promise<void> {
       }
     }
 
-    lastSyncAt = new Date().toISOString();
+    if (member) {
+      linkState = "ok";
+      if (lastError === t("pt", "sync.notLinked")) lastError = null;
+      lastSyncAt = new Date().toISOString();
+    }
   } catch (error) {
     lastError = error instanceof Error ? error.message : "Falha na sincronização";
   } finally {
@@ -858,7 +1002,7 @@ export async function pushCustomerImmediate(customer: Customer): Promise<void> {
 export async function refetchOwnerProducts(): Promise<number> {
   if (productFetchLock) return productFetchLock;
   productFetchLock = (async () => {
-    await ensureAnonymousSession();
+    await ensureDeviceAuth();
     const settings = await ensureSettings();
     let linkedOwnerId = "";
     try {
@@ -884,8 +1028,8 @@ export async function refetchOwnerProducts(): Promise<number> {
       throw new Error(error.message);
     }
     const rows = (data ?? []) as RemoteProduct[];
-    await applyFetchedProducts(rows);
-    return rows.length;
+    await applyFetchedProducts(rows, ownerId);
+    return (await db.products.count()) || rows.length;
   })().finally(() => {
     productFetchLock = null;
   });
@@ -894,7 +1038,7 @@ export async function refetchOwnerProducts(): Promise<number> {
 
 /** Ajudante/Desktop: inherit Chefe pix, WhatsApp, currency, language, payment link. */
 export async function refetchOwnerSettings(): Promise<Settings> {
-  await ensureAnonymousSession();
+  await ensureDeviceAuth();
   const local = await ensureSettings();
   if (!supabaseConfigured) {
     rememberPrefs(local);
@@ -1090,7 +1234,7 @@ export async function fetchVendorSalesFromSupabase(): Promise<Sale[]> {
 }
 
 export async function refetchOwnerCustomers(): Promise<number> {
-  await ensureAnonymousSession();
+  await ensureDeviceAuth();
   const settings = await ensureSettings();
   const ownerId = getActiveOwnerId(settings);
   if (!ownerId || !supabaseConfigured) return 0;
@@ -1107,6 +1251,9 @@ export async function refetchOwnerCustomers(): Promise<number> {
   }
   if (error) throw new Error(error.message);
   const rows = ((data ?? []) as RemoteCustomer[]).map(fromRemoteCustomer);
+  if (rows.length === 0 && !(await allowEmptyReplace(ownerId, "customers"))) {
+    return db.customers.count();
+  }
   await db.transaction("rw", db.customers, async () => {
     const dirty = (await db.customers.toArray()).filter((c) => c.dirty);
     await db.customers.clear();
@@ -1126,6 +1273,7 @@ export async function hydrateCloudShop(): Promise<void> {
 }
 
 export async function refetchOwnerSales(): Promise<number> {
+  await ensureDeviceAuth();
   const settings = await ensureSettings();
   const currentUser = { id: settings.vendorId };
   const ownerId = isOwnerDevice(settings)
@@ -1142,6 +1290,9 @@ export async function refetchOwnerSales(): Promise<number> {
   if (error) throw new Error(error.message);
   const rows = (data ?? []) as RemoteSale[];
   const incoming = rows.filter((r) => r?.id).map(fromRemoteSale);
+  if (incoming.length === 0 && !(await allowEmptyReplace(ownerId, "sales"))) {
+    return db.sales.count();
+  }
   const keep = new Set(incoming.map((s) => s.id));
   await db.transaction("rw", db.sales, async () => {
     const dirty = (await db.sales.toArray()).filter((s) => s.dirty && !keep.has(s.id));

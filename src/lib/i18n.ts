@@ -152,6 +152,11 @@ const DICT: Record<Lang, Record<string, string>> = {
     "pairing.locked": "Muitas tentativas. Espere 15 minutos e peça um código novo ao dono.",
     "pairing.notFound": "Código não encontrado. Confira os 6 dígitos.",
     "pairing.gerenteOwnerOnly": "Só o dono gera código de gerente.",
+    "sync.notLinked": "Ainda não vinculado",
+    "sync.unsyncedDirty": "Vendas offline ainda não sincronizaram. Conecte a internet e tente de novo.",
+    "sync.loseDirtyConfirm": "Continuar e perder essas vendas?",
+    "sync.helperRepair": "Peça um novo código ao dono para reconectar",
+    "sync.helperRepairCta": "Inserir código",
   },
   en: {
     "nav.sell": "Sell",
@@ -302,6 +307,11 @@ const DICT: Record<Lang, Record<string, string>> = {
     "pairing.locked": "Too many tries. Wait 15 minutes and ask the owner for a new code.",
     "pairing.notFound": "Code not found. Check the 6 digits.",
     "pairing.gerenteOwnerOnly": "Only the owner can create a manager code.",
+    "sync.notLinked": "Not linked yet",
+    "sync.unsyncedDirty": "Offline sales have not synced yet. Connect to the internet and try again.",
+    "sync.loseDirtyConfirm": "Continue and lose them?",
+    "sync.helperRepair": "Ask the owner for a new code to reconnect",
+    "sync.helperRepairCta": "Enter code",
   },
   es: {
     "nav.sell": "Vender",
@@ -452,6 +462,11 @@ const DICT: Record<Lang, Record<string, string>> = {
     "pairing.locked": "Demasiados intentos. Espera 15 minutos y pide un código nuevo al dueño.",
     "pairing.notFound": "Código no encontrado. Revisa los 6 dígitos.",
     "pairing.gerenteOwnerOnly": "Solo el dueño genera código de gerente.",
+    "sync.notLinked": "Aún no vinculado",
+    "sync.unsyncedDirty": "Las ventas sin conexión aún no sincronizaron. Conéctate a internet e inténtalo de nuevo.",
+    "sync.loseDirtyConfirm": "¿Continuar y perderlas?",
+    "sync.helperRepair": "Pide un código nuevo al dueño para reconectar",
+    "sync.helperRepairCta": "Ingresar código",
   },
 };
 
