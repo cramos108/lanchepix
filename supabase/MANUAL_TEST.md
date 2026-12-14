@@ -14,6 +14,15 @@ After the lock-down script on a **test** project (or after you say go):
 
 Also: a helper already in `vendor_members` as `gerente`/`ajudante` calling claim on that vendor → `already a member of this vendor`. One auth uid can claim at most one listed id. After `legacy_claim_config.claim_deadline` (30 days), new claims fail with `legacy claim window closed`.
 
+## Cross-tenant writes
+
+As authenticated user B (not a member of vendor A):
+
+1. `insert into public.products (vendor_id, owner_id, name, price_cents) values ('<A>', auth.uid(), 'x', 100);` → RLS failure. Trigger sets `owner_id = vendor_id` (A) first; B is not a member of A. Same for `sales`, `customers`, and `settings` (including a fake Pix key). A's rows stay unchanged.
+2. `update public.settings set plan = 'equipe' where vendor_id = auth.uid();` → `plan` stays `OLD.plan`. Inserts from the app force `plan = 'free'`. Stripe webhook with the service role can still set `pro` / `equipe`.
+3. `insert into public.device_sessions (device_id, owner_id, role) values (auth.uid(), '<A>', 'dono');` → RLS failure.
+4. Owner A still syncs products, sales, customers, and settings. A paired helper still reads the catalog, records sales, and (if allowed) edits prices. Helper catalog inserts stay blocked unless role is `dono`/`gerente`.
+
 ## Store backup (preview, live policies still open)
 
 1. Owner-only **Proteger minha loja** converts anonymous → email; uid stays the same.

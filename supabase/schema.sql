@@ -91,9 +91,9 @@ alter table public.sales add constraint sales_status_check
 alter table public.products add column if not exists owner_id uuid;
 alter table public.sales add column if not exists owner_id uuid;
 alter table public.customers add column if not exists owner_id uuid;
-update public.products set owner_id = vendor_id where owner_id is null;
-update public.sales set owner_id = vendor_id where owner_id is null;
-update public.customers set owner_id = vendor_id where owner_id is null;
+update public.products set owner_id = vendor_id where owner_id is distinct from vendor_id;
+update public.sales set owner_id = vendor_id where owner_id is distinct from vendor_id;
+update public.customers set owner_id = vendor_id where owner_id is distinct from vendor_id;
 create index if not exists products_owner_id_idx on public.products (owner_id, updated_at desc);
 create index if not exists sales_owner_id_idx on public.sales (owner_id, updated_at desc);
 create index if not exists customers_owner_id_idx on public.customers (owner_id);
@@ -269,9 +269,10 @@ alter table public.sales add column if not exists attendant_name text;
 alter table public.sales add column if not exists owner_id uuid;
 alter table public.products add column if not exists owner_id uuid;
 alter table public.customers add column if not exists owner_id uuid;
-update public.products set owner_id = vendor_id where owner_id is null;
-update public.sales set owner_id = vendor_id where owner_id is null;
-update public.customers set owner_id = vendor_id where owner_id is null;
+update public.products set owner_id = vendor_id where owner_id is distinct from vendor_id;
+update public.sales set owner_id = vendor_id where owner_id is distinct from vendor_id;
+update public.customers set owner_id = vendor_id where owner_id is distinct from vendor_id;
+update public.settings set owner_id = vendor_id where owner_id is distinct from vendor_id;
 
 alter table public.sales drop constraint if exists sales_status_check;
 alter table public.sales add constraint sales_status_check
@@ -422,8 +423,7 @@ stable
 security definer
 set search_path = public
 as $$
-  select public.is_vendor_member(p_vendor_id)
-      or (p_owner_id is not null and public.is_vendor_member(p_owner_id));
+  select public.is_vendor_member(p_vendor_id);
 $$;
 
 create or replace function public.helper_can_edit_prices(p_vendor_id uuid)
@@ -437,12 +437,66 @@ as $$
     select 1
     from public.settings s
     where s.allow_helper_edit_prices = true
-      and (
-        s.vendor_id = p_vendor_id
-        or s.owner_id = p_vendor_id
-      )
+      and s.vendor_id = p_vendor_id
   );
 $$;
+
+-- App always writes owner_id = vendor_id. Force it so WITH CHECK cannot
+-- be satisfied via owner_id while vendor_id points at another tenant.
+create or replace function public.lanchepix_force_owner_id()
+returns trigger
+language plpgsql
+set search_path = public
+as $$
+begin
+  new.owner_id := new.vendor_id;
+  return new;
+end;
+$$;
+
+drop trigger if exists products_force_owner_id on public.products;
+create trigger products_force_owner_id
+  before insert or update on public.products
+  for each row execute function public.lanchepix_force_owner_id();
+
+drop trigger if exists sales_force_owner_id on public.sales;
+create trigger sales_force_owner_id
+  before insert or update on public.sales
+  for each row execute function public.lanchepix_force_owner_id();
+
+drop trigger if exists customers_force_owner_id on public.customers;
+create trigger customers_force_owner_id
+  before insert or update on public.customers
+  for each row execute function public.lanchepix_force_owner_id();
+
+drop trigger if exists settings_force_owner_id on public.settings;
+create trigger settings_force_owner_id
+  before insert or update on public.settings
+  for each row execute function public.lanchepix_force_owner_id();
+
+-- Stripe webhook (service_role) is the only client allowed to change plan.
+create or replace function public.lanchepix_settings_lock_plan()
+returns trigger
+language plpgsql
+set search_path = public
+as $$
+begin
+  if coalesce(auth.role(), '') = 'service_role' then
+    return new;
+  end if;
+  if tg_op = 'INSERT' then
+    new.plan := 'free';
+  else
+    new.plan := old.plan;
+  end if;
+  return new;
+end;
+$$;
+
+drop trigger if exists settings_lock_plan on public.settings;
+create trigger settings_lock_plan
+  before insert or update on public.settings
+  for each row execute function public.lanchepix_settings_lock_plan();
 
 -- One-time claim of a pre-migration vendor_id listed in legacy_vendor_claims.
 -- Atomic UPDATE ... WHERE claimed_by IS NULL RETURNING is the lock.
@@ -732,89 +786,90 @@ create policy "vendor_members_delete" on public.vendor_members
     or public.vendor_member_role(vendor_id) = 'dono'
   );
 
--- products
+-- products / sales / customers / settings: membership is vendor_id only.
+-- owner_id is forced equal by lanchepix_force_owner_id().
 create policy "products_select_member" on public.products
   for select to authenticated
-  using (public.can_access_vendor(vendor_id, owner_id));
+  using (public.is_vendor_member(vendor_id));
 
 create policy "products_insert_catalog" on public.products
   for insert to authenticated
-  with check (public.vendor_member_role(coalesce(owner_id, vendor_id)) in ('dono', 'gerente'));
+  with check (public.vendor_member_role(vendor_id) in ('dono', 'gerente'));
 
 create policy "products_update_catalog" on public.products
   for update to authenticated
   using (
-    public.vendor_member_role(coalesce(owner_id, vendor_id)) in ('dono', 'gerente')
+    public.vendor_member_role(vendor_id) in ('dono', 'gerente')
     or (
-      public.vendor_member_role(coalesce(owner_id, vendor_id)) = 'ajudante'
-      and public.helper_can_edit_prices(coalesce(owner_id, vendor_id))
+      public.vendor_member_role(vendor_id) = 'ajudante'
+      and public.helper_can_edit_prices(vendor_id)
     )
   )
   with check (
-    public.vendor_member_role(coalesce(owner_id, vendor_id)) in ('dono', 'gerente')
+    public.vendor_member_role(vendor_id) in ('dono', 'gerente')
     or (
-      public.vendor_member_role(coalesce(owner_id, vendor_id)) = 'ajudante'
-      and public.helper_can_edit_prices(coalesce(owner_id, vendor_id))
+      public.vendor_member_role(vendor_id) = 'ajudante'
+      and public.helper_can_edit_prices(vendor_id)
     )
   );
 
 create policy "products_delete_catalog" on public.products
   for delete to authenticated
-  using (public.vendor_member_role(coalesce(owner_id, vendor_id)) in ('dono', 'gerente'));
+  using (public.vendor_member_role(vendor_id) in ('dono', 'gerente'));
 
 -- sales
 create policy "sales_select_member" on public.sales
   for select to authenticated
-  using (public.can_access_vendor(vendor_id, owner_id));
+  using (public.is_vendor_member(vendor_id));
 
 create policy "sales_insert_member" on public.sales
   for insert to authenticated
-  with check (public.can_access_vendor(vendor_id, owner_id));
+  with check (public.is_vendor_member(vendor_id));
 
 create policy "sales_update_member" on public.sales
   for update to authenticated
-  using (public.can_access_vendor(vendor_id, owner_id))
-  with check (public.can_access_vendor(vendor_id, owner_id));
+  using (public.is_vendor_member(vendor_id))
+  with check (public.is_vendor_member(vendor_id));
 
 create policy "sales_delete_member" on public.sales
   for delete to authenticated
-  using (public.vendor_member_role(coalesce(owner_id, vendor_id)) in ('dono', 'gerente'));
+  using (public.vendor_member_role(vendor_id) in ('dono', 'gerente'));
 
 -- customers
 create policy "customers_select_member" on public.customers
   for select to authenticated
-  using (public.can_access_vendor(vendor_id, owner_id));
+  using (public.is_vendor_member(vendor_id));
 
 create policy "customers_insert_member" on public.customers
   for insert to authenticated
-  with check (public.can_access_vendor(vendor_id, owner_id));
+  with check (public.is_vendor_member(vendor_id));
 
 create policy "customers_update_member" on public.customers
   for update to authenticated
-  using (public.can_access_vendor(vendor_id, owner_id))
-  with check (public.can_access_vendor(vendor_id, owner_id));
+  using (public.is_vendor_member(vendor_id))
+  with check (public.is_vendor_member(vendor_id));
 
 create policy "customers_delete_member" on public.customers
   for delete to authenticated
-  using (public.vendor_member_role(coalesce(owner_id, vendor_id)) in ('dono', 'gerente'));
+  using (public.vendor_member_role(vendor_id) in ('dono', 'gerente'));
 
 -- settings (helpers may read Pix key of the vendor they joined; no public read)
 create policy "settings_select_member" on public.settings
   for select to authenticated
-  using (public.can_access_vendor(vendor_id, owner_id));
+  using (public.is_vendor_member(vendor_id));
 
 create policy "settings_insert_owner_mgr" on public.settings
   for insert to authenticated
-  with check (public.vendor_member_role(coalesce(owner_id, vendor_id)) in ('dono', 'gerente'));
+  with check (public.vendor_member_role(vendor_id) in ('dono', 'gerente'));
 
 create policy "settings_update_owner_mgr" on public.settings
   for update to authenticated
-  using (public.vendor_member_role(coalesce(owner_id, vendor_id)) in ('dono', 'gerente'))
-  with check (public.vendor_member_role(coalesce(owner_id, vendor_id)) in ('dono', 'gerente'));
+  using (public.vendor_member_role(vendor_id) in ('dono', 'gerente'))
+  with check (public.vendor_member_role(vendor_id) in ('dono', 'gerente'));
 
 create policy "settings_delete_dono" on public.settings
   for delete to authenticated
-  using (public.vendor_member_role(coalesce(owner_id, vendor_id)) = 'dono');
+  using (public.vendor_member_role(vendor_id) = 'dono');
 
 -- pairing_codes: owners write; redeem happens via redeem_pairing_code()
 create policy "pairing_codes_select_member" on public.pairing_codes
@@ -834,15 +889,23 @@ create policy "pairing_codes_delete_owner_mgr" on public.pairing_codes
   for delete to authenticated
   using (public.vendor_member_role(owner_id) in ('dono', 'gerente'));
 
--- device_sessions
+-- device_sessions: write only for a vendor the caller belongs to.
 create policy "device_sessions_select_member" on public.device_sessions
   for select to authenticated
   using (public.is_vendor_member(owner_id) or device_id = auth.uid());
 
-create policy "device_sessions_write_member" on public.device_sessions
-  for all to authenticated
-  using (public.is_vendor_member(owner_id) or device_id = auth.uid())
-  with check (public.is_vendor_member(owner_id) or device_id = auth.uid());
+create policy "device_sessions_insert_member" on public.device_sessions
+  for insert to authenticated
+  with check (public.is_vendor_member(owner_id));
+
+create policy "device_sessions_update_member" on public.device_sessions
+  for update to authenticated
+  using (public.is_vendor_member(owner_id))
+  with check (public.is_vendor_member(owner_id));
+
+create policy "device_sessions_delete_member" on public.device_sessions
+  for delete to authenticated
+  using (public.is_vendor_member(owner_id));
 
 -- store_pairs: unused by the Next.js app (no src/ queries). Live leftover
 -- from an earlier pairing experiment (0 rows). Locked anyway so the old
@@ -960,6 +1023,40 @@ begin
   end if;
 end $$;
 
+do $$
+declare
+  bad text;
+begin
+  select string_agg(format('%s.%s', tablename, policyname), '; ')
+  into bad
+  from pg_policies
+  where schemaname = 'public'
+    and tablename in ('products', 'sales', 'customers', 'settings')
+    and (
+      coalesce(qual, '') like '%can_access_vendor%'
+      or coalesce(with_check, '') like '%can_access_vendor%'
+      or coalesce(qual, '') like '%coalesce(owner_id%'
+      or coalesce(with_check, '') like '%coalesce(owner_id%'
+    );
+  if bad is not null then
+    raise exception 'Tenant policies still key off owner_id/can_access_vendor: %', bad;
+  end if;
+
+  select string_agg(format('%s.%s', tablename, policyname), '; ')
+  into bad
+  from pg_policies
+  where schemaname = 'public'
+    and tablename = 'device_sessions'
+    and cmd in ('INSERT', 'UPDATE', 'ALL')
+    and (
+      coalesce(qual, '') like '%device_id = auth.uid()%'
+      or coalesce(with_check, '') like '%device_id = auth.uid()%'
+    );
+  if bad is not null then
+    raise exception 'device_sessions write still allows device_id = auth.uid(): %', bad;
+  end if;
+end $$;
+
 -- ---------------------------------------------------------------------------
 -- Manual test checklist (SQL Editor, as a second anonymous user):
 --   1. claim_legacy_vendor('<already-claimed vendor_id>')
@@ -968,6 +1065,12 @@ end $$;
 --      → vendor not listed for legacy claim
 --   3. claim_legacy_vendor(auth.uid())
 --      → cannot claim auth user id
+-- Cross-tenant writes (user B, A's vendor_id):
+--   4. insert products/sales/customers/settings with vendor_id = A
+--      (even with owner_id = B) → RLS failure; A's rows unchanged
+--   5. update own settings.plan to 'pro'/'equipe' → plan stays OLD.plan
+--   6. insert device_sessions with owner_id = A → RLS failure
+--   7. Owner A and a paired helper still sync products/sales/customers/settings
 -- Local Dexie vendor_id on that device must stay unchanged.
 -- Full steps: supabase/MANUAL_TEST.md
 -- ---------------------------------------------------------------------------

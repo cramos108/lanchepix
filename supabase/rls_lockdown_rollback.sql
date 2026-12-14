@@ -7,6 +7,15 @@
 -- Keeps claim_legacy_vendor, legacy_vendor_claims, and legacy_claim_config
 -- unless you uncomment the optional drops at the bottom. The tightened claim
 -- RPC is safe to leave in place while using(true) is back.
+-- Drops owner_id/plan triggers so the restored using(true) policies match
+-- pre-lockdown write behavior. Policy loop also drops vendor_id-only names
+-- (products_* / sales_* / customers_* / settings_* / device_sessions_*).
+
+drop trigger if exists products_force_owner_id on public.products;
+drop trigger if exists sales_force_owner_id on public.sales;
+drop trigger if exists customers_force_owner_id on public.customers;
+drop trigger if exists settings_force_owner_id on public.settings;
+drop trigger if exists settings_lock_plan on public.settings;
 
 -- Drop lock-down policies (same table set as the forward migration)
 do $$
@@ -103,6 +112,8 @@ to anon, authenticated;
 
 -- Optional: keep vendor_members / RPCs / claim allowlist in place (harmless
 -- while using(true) is back). Uncomment to remove them too.
+-- drop function if exists public.lanchepix_settings_lock_plan();
+-- drop function if exists public.lanchepix_force_owner_id();
 -- drop function if exists public.redeem_pairing_code(text);
 -- drop function if exists public.claim_legacy_vendor(uuid);
 -- drop function if exists public.helper_can_edit_prices(uuid);
