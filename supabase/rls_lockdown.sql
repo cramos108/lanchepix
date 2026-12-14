@@ -14,11 +14,14 @@
 --   - Existing helpers scan a new pairing code once
 --   - A second anonymous user cannot claim a claimed, unlisted, or uid-style id
 --
--- Rollback: supabase/rls_lockdown_rollback.sql (restores using(true) policies).
+-- Rollback: supabase/rls_lockdown_rollback.sql (11 live open policies;
+-- device_sessions stays locked).
 -- Verify:
 --   select tablename, policyname, roles, qual
 --   from pg_policies where schemaname = 'public';
 --   No row should have qual = 'true' for anon or public.
+
+begin;
 
 create extension if not exists "pgcrypto";
 
@@ -953,6 +956,8 @@ begin
     raise exception 'pairing_codes SELECT still allows helpers via is_vendor_member: %', bad;
   end if;
 end $$;
+
+commit;
 
 -- ---------------------------------------------------------------------------
 -- Manual test checklist (SQL Editor, as a second anonymous user):
